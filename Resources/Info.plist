@@ -17,15 +17,21 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.2.0</string>
+	<string>1.4.0</string>
 	<key>CFBundleVersion</key>
-	<string>7</string>
+	<string>9</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
 	<key>LSUIElement</key>
 	<true/>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Lock Anyway checks whether your trusted Bluetooth devices are connected or nearby so it can lock sooner when you leave. It never reads their data.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSLocationUsageDescription</key>
+	<string>Lock Anyway uses Location only to show the name of the Wi-Fi network you mark as trusted.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Lock Anyway uses Location only to show the name of the Wi-Fi network you mark as trusted.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

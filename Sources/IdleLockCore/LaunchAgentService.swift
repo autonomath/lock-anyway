@@ -16,10 +16,6 @@ public final class LaunchAgentService {
         self.logger = logger
     }
 
-    public var isInstalled: Bool {
-        FileManager.default.fileExists(atPath: plistURL.path)
-    }
-
     public func installLaunchAgent(loadNow: Bool = false, executableURL: URL? = nil) throws {
         let targetExecutableURL = executableURL ?? currentExecutableURL()
         guard FileManager.default.isExecutableFile(atPath: targetExecutableURL.path) else {

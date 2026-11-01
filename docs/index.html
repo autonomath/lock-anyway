@@ -27,7 +27,7 @@
     "operatingSystem": "macOS 13 or later on Apple silicon",
     "description": "Locks your Mac after real keyboard and mouse inactivity, even when another app keeps it awake.",
     "downloadUrl": "https://github.com/autonomath/lock-anyway/releases/latest/download/LockAnyway.dmg",
-    "softwareVersion": "1.2.0",
+    "softwareVersion": "1.4.0",
     "isAccessibleForFree": true,
     "license": "https://opensource.org/license/mit"
   }
@@ -132,7 +132,7 @@
 
     <section class="control section" id="controls">
       <div class="control-visual">
-        <img src="screenshots/preferences.png" alt="Lock Anyway preferences for delay, countdown, pausing, battery alerts, and Start at Login">
+        <img src="screenshots/preferences.png" alt="Lock Anyway's Away preferences: lock after 30 seconds while trusted AirPods, an iPhone, an AirTag, a SmartTag, or the home network are gone">
       </div>
       <div class="control-copy">
         <p class="section-kicker">Your timing, your call</p>
@@ -148,6 +148,10 @@
           </li>
           <li>
             <span>03</span>
+            <div><strong>Lock sooner when you leave</strong><p>Trust your AirPods, iPhone, AirTag, or home network. While they're gone, it locks after 30 idle seconds.</p></div>
+          </li>
+          <li>
+            <span>04</span>
             <div><strong>Low-battery alerts</strong><p>Warnings at 10%, 5%, and 2% that close when you plug in.</p></div>
           </li>
         </ul>
@@ -208,6 +212,10 @@
         <details>
           <summary>Why might macOS ask for Accessibility permission?<span>+</span></summary>
           <p>Usually it won't. Lock Anyway locks your session directly and asks for Accessibility only on systems where it must press Control–Command–Q instead.</p>
+        </details>
+        <details>
+          <summary>Why might it ask for Bluetooth or Location?<span>+</span></summary>
+          <p>Only if you turn on away mode. Bluetooth lets it see whether your trusted devices are nearby. Location is asked once, only to show your Wi-Fi network's name, and Lock Anyway never reads where you are.</p>
         </details>
         <details>
           <summary>Will downloads or remote sessions keep running?<span>+</span></summary>

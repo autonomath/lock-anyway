@@ -21,8 +21,13 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("ApplicationServices"),
+                .linkedFramework("CoreBluetooth"),
+                .linkedFramework("CoreLocation"),
+                .linkedFramework("CoreWLAN"),
+                .linkedFramework("IOBluetooth"),
                 .linkedFramework("IOKit"),
-                .linkedFramework("SwiftUI")
+                .linkedFramework("SwiftUI"),
+                .linkedFramework("SystemConfiguration")
             ]
         ),
         .executableTarget(

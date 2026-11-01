@@ -3,7 +3,6 @@ import Foundation
 public enum IdleLockDefaults {
     public static let delayPresetSeconds: [TimeInterval] = [60, 180, 300, 600, 900, 1_800]
     public static let countdownPresetSeconds: [TimeInterval] = [10, 30, 60]
-    public static let snoozePresetSeconds: [TimeInterval] = [900, 1_800, 3_600, 7_200]
     public static let defaultDelaySeconds: TimeInterval = 300
     public static let defaultCountdownSeconds: TimeInterval = 30
     public static let minimumDelaySeconds: TimeInterval = 5
@@ -107,6 +106,20 @@ public enum SettingsValidator {
         }
         let maximum = max(1, delaySeconds - 1)
         return min(max(seconds.rounded(), 1), maximum)
+    }
+
+    public static func sanitizeAwayDelay(_ seconds: TimeInterval) -> TimeInterval {
+        guard seconds.isFinite else {
+            return AwayDefaults.defaultDelaySeconds
+        }
+        return min(max(seconds.rounded(), AwayDefaults.minimumDelaySeconds), IdleLockDefaults.maximumDelaySeconds)
+    }
+
+    public static func sanitizeAwayCountdown(_ seconds: TimeInterval) -> TimeInterval {
+        guard seconds.isFinite else {
+            return AwayDefaults.defaultCountdownSeconds
+        }
+        return min(max(seconds.rounded(), 1), IdleLockDefaults.maximumDelaySeconds)
     }
 }
 

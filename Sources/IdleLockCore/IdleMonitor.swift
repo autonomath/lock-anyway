@@ -4,7 +4,7 @@ import Foundation
 public final class IdleMonitor {
     private enum Mode {
         case normal
-        case countdown(startIdle: TimeInterval, deadline: Date)
+        case countdown(startIdle: TimeInterval, deadline: Date, awayReason: String?)
         case test(deadline: Date)
         case verifyingLock(referenceIdle: TimeInterval?, deadline: Date)
         case locked(referenceIdle: TimeInterval?)
@@ -22,6 +22,10 @@ public final class IdleMonitor {
     private var lastHIDError: String?
     private var pendingPostponedHide: DispatchWorkItem?
     private var sessionObserverTokens: [NSObjectProtocol] = []
+    private var awayStartIdle: TimeInterval?
+
+    /// Away mode shortens the idle delay while trusted devices or networks are gone.
+    public weak var awaySource: AwayScheduleSource?
 
     public private(set) var state: IdleLockRunState = .active {
         didSet {
@@ -58,6 +62,9 @@ public final class IdleMonitor {
         }
         self.overlay.onEdgeDismiss = { [weak self] in
             self?.dismissPopupFromScreenEdge()
+        }
+        self.overlay.onPauseAway = { [weak self] in
+            self?.pauseAwayFromCountdown()
         }
     }
 
@@ -120,12 +127,45 @@ public final class IdleMonitor {
 
     public func testCountdown() {
         pendingPostponedHide?.cancel()
+        // The test pauses idle polling, so the away cycle restarts when polling resumes.
+        awayStartIdle = nil
         let duration = max(1, settings.countdownSeconds)
         mode = .test(deadline: Date().addingTimeInterval(duration))
         logger.log("Test countdown started for \(Int(duration))s")
         overlay.showCountdown(remainingSeconds: Int(duration.rounded(.up)))
         state = .countdown(Int(duration.rounded(.up)))
         schedule(after: 1)
+    }
+
+    /// Shows the away countdown as it appears when a trusted device is gone, without locking.
+    public func testAwayCountdown(reason: String, symbol: String?) {
+        pendingPostponedHide?.cancel()
+        awayStartIdle = nil
+        let duration = max(1, settings.effectiveAwayCountdownSeconds)
+        mode = .test(deadline: Date().addingTimeInterval(duration))
+        logger.log("Test away countdown started for \(Int(duration))s")
+        overlay.showCountdown(remainingSeconds: Int(duration.rounded(.up)), reason: reason, symbol: symbol)
+        state = .countdown(Int(duration.rounded(.up)))
+        schedule(after: 1)
+    }
+
+    private func pauseAwayFromCountdown() {
+        if case .test = mode {
+            logger.log("Test countdown closed from Pause Away Mode")
+            mode = .normal
+            overlay.hide()
+            state = settings.isPaused ? .paused(settings.pauseDescription ?? "Paused") : .active
+            schedule(after: 1)
+            return
+        }
+        // Clearing away mode cancels the away countdown through awayStatusDidChange.
+        awaySource?.pauseUntilSignalReturns()
+        if isAwayCountdown {
+            // Away mode was already off; close the popup anyway.
+            cancelCountdown(showPostponed: false)
+            state = .active
+            schedule(after: 1)
+        }
     }
 
     public func pause(for seconds: TimeInterval) {
@@ -158,6 +198,7 @@ public final class IdleMonitor {
     }
 
     public func dismissPopup() {
+        let wasAwayCountdown = isAwayCountdown
         pendingPostponedHide?.cancel()
         mode = .normal
         overlay.hide()
@@ -167,10 +208,14 @@ public final class IdleMonitor {
             state = .active
         }
         logger.log("Popup dismissed")
+        if wasAwayCountdown {
+            awaySource?.recordAwayCountdownCanceledByActivity()
+        }
         schedule(after: 5)
     }
 
     public func dismissPopupFromScreenEdge() {
+        let wasAwayCountdown = isAwayCountdown
         pendingPostponedHide?.cancel()
         mode = .normal
         overlay.hide()
@@ -180,6 +225,9 @@ public final class IdleMonitor {
             state = .active
         }
         logger.log("Popup hidden by cursor at screen edge")
+        if wasAwayCountdown {
+            awaySource?.recordAwayCountdownCanceledByActivity()
+        }
         schedule(after: 5)
     }
 
@@ -204,8 +252,8 @@ public final class IdleMonitor {
         switch mode {
         case .normal:
             normalTick()
-        case .countdown(let startIdle, let deadline):
-            countdownTick(startIdle: startIdle, deadline: deadline)
+        case .countdown(let startIdle, let deadline, let awayReason):
+            countdownTick(startIdle: startIdle, deadline: deadline, awayReason: awayReason)
         case .test(let deadline):
             testTick(deadline: deadline)
         case .verifyingLock(let referenceIdle, let deadline):
@@ -230,14 +278,15 @@ public final class IdleMonitor {
         do {
             let idle = try idleReader.idleSeconds()
             lastHIDError = nil
+            let lockSchedule = currentSchedule(idle: idle)
             let decision = IdleStateMachine.decision(
                 idleSeconds: idle,
-                delaySeconds: settings.lockDelaySeconds,
-                countdownSeconds: settings.countdownSeconds,
+                delaySeconds: lockSchedule.delaySeconds,
+                countdownSeconds: lockSchedule.countdownSeconds,
                 pausedIndefinitely: settings.pausedIndefinitely,
                 pausedUntil: settings.pausedUntil
             )
-            handle(decision: decision, idleSeconds: idle)
+            handle(decision: decision, idleSeconds: idle, awayReason: lockSchedule.awayReason)
         } catch {
             let message = error.localizedDescription
             if lastHIDError != message {
@@ -249,7 +298,7 @@ public final class IdleMonitor {
         }
     }
 
-    private func handle(decision: IdleMonitorDecision, idleSeconds: TimeInterval) {
+    private func handle(decision: IdleMonitorDecision, idleSeconds: TimeInterval, awayReason: String?) {
         switch decision {
         case .paused(let reason):
             overlay.hide()
@@ -260,27 +309,35 @@ public final class IdleMonitor {
             state = .active
             schedule(after: nextPoll)
         case .countdown(let remaining):
-            startCountdown(remaining: remaining, startIdle: idleSeconds)
+            startCountdown(remaining: remaining, startIdle: idleSeconds, awayReason: awayReason)
         case .lockNow:
-            logger.log("Idle threshold reached; locking")
+            if let awayReason {
+                logger.log("Idle threshold reached while away (\(awayReason)); locking")
+            } else {
+                logger.log("Idle threshold reached; locking")
+            }
             beginLock(referenceIdle: idleSeconds)
         }
     }
 
-    private func startCountdown(remaining: TimeInterval, startIdle: TimeInterval) {
+    private func startCountdown(remaining: TimeInterval, startIdle: TimeInterval, awayReason: String?) {
         let rounded = CountdownClock.displaySeconds(remaining: remaining)
         let deadline = Date().addingTimeInterval(TimeInterval(rounded))
-        mode = .countdown(startIdle: startIdle, deadline: deadline)
+        mode = .countdown(startIdle: startIdle, deadline: deadline, awayReason: awayReason)
         if settings.soundEnabled {
             NSSound.beep()
         }
-        logger.log("Countdown started remaining=\(rounded)s idle=\(Int(startIdle))s")
-        overlay.showCountdown(remainingSeconds: rounded)
+        if let awayReason {
+            logger.log("Away countdown started remaining=\(rounded)s idle=\(Int(startIdle))s reason=\(awayReason)")
+        } else {
+            logger.log("Countdown started remaining=\(rounded)s idle=\(Int(startIdle))s")
+        }
+        overlay.showCountdown(remainingSeconds: rounded, reason: awayReason, symbol: awaySymbol(for: awayReason))
         state = .countdown(rounded)
         schedule(after: CountdownClock.nextPollInterval(until: deadline))
     }
 
-    private func countdownTick(startIdle: TimeInterval, deadline: Date) {
+    private func countdownTick(startIdle: TimeInterval, deadline: Date, awayReason: String?) {
         do {
             let idle = try idleReader.idleSeconds()
             if IdleStateMachine.shouldCancelCountdown(currentIdle: idle, countdownStartIdle: startIdle) {
@@ -291,6 +348,9 @@ public final class IdleMonitor {
                 } else {
                     logger.log("Countdown canceled by HID activity")
                     cancelCountdown(showPostponed: true)
+                }
+                if awayReason != nil {
+                    awaySource?.recordAwayCountdownCanceledByActivity()
                 }
                 schedule(after: 5)
                 return
@@ -313,6 +373,101 @@ public final class IdleMonitor {
             state = .disabled(message)
             schedule(after: 5)
         }
+    }
+
+    /// Applies an away mode change. Leaving shortens a running countdown but never lengthens it. Coming
+    /// back cancels an away countdown unless the normal schedule would be counting down too.
+    public func awayStatusDidChange(_ change: AwayChange) {
+        if change.previous.isAway != change.current.isAway {
+            awayStartIdle = nil
+        }
+
+        guard case .countdown(let startIdle, let deadline, let awayReason) = mode else {
+            if case .normal = mode {
+                schedule(after: 0.25)
+            }
+            return
+        }
+
+        let idle = (try? idleReader.idleSeconds()) ?? startIdle
+        let reason = change.current.isAway ? change.current.reason : nil
+        let adjustment = AwaySchedule.countdownAdjustment(
+            isAway: change.current.isAway,
+            countdownWasAway: awayReason != nil,
+            remaining: deadline.timeIntervalSinceNow,
+            idle: idle,
+            schedule: currentSchedule(idle: idle),
+            normalDelay: settings.lockDelaySeconds,
+            normalCountdown: settings.countdownSeconds
+        )
+
+        switch adjustment {
+        case .cancel:
+            logger.log(Self.awayClearedLogMessage(change.clearedBy))
+            cancelCountdown(showPostponed: false)
+            state = .active
+            schedule(after: 1)
+        case .shorten(let remaining):
+            let seconds = CountdownClock.displaySeconds(remaining: remaining)
+            logger.log("Countdown shortened to \(seconds)s while away (\(reason ?? "away"))")
+            restartCountdown(startIdle: startIdle, seconds: seconds, awayReason: reason)
+        case .continueNormally(let remaining):
+            logger.log("Away mode off; the normal countdown continues")
+            restartCountdown(startIdle: startIdle, seconds: CountdownClock.displaySeconds(remaining: remaining), awayReason: nil)
+        case .unchanged:
+            // A normal countdown stays normal; an away countdown follows the current reason.
+            let updatedReason = awayReason == nil ? nil : reason
+            mode = .countdown(startIdle: startIdle, deadline: deadline, awayReason: updatedReason)
+            overlay.updateReason(updatedReason, symbol: awaySymbol(for: updatedReason))
+        }
+    }
+
+    private func restartCountdown(startIdle: TimeInterval, seconds: Int, awayReason: String?) {
+        let deadline = Date().addingTimeInterval(TimeInterval(seconds))
+        mode = .countdown(startIdle: startIdle, deadline: deadline, awayReason: awayReason)
+        overlay.updateReason(awayReason, symbol: awaySymbol(for: awayReason))
+        overlay.updateCountdown(remainingSeconds: seconds)
+        state = .countdown(seconds)
+        schedule(after: CountdownClock.nextPollInterval(until: deadline))
+    }
+
+    private func awaySymbol(for reason: String?) -> String? {
+        reason == nil ? nil : awaySource?.awayState.symbol
+    }
+
+    private static func awayClearedLogMessage(_ cause: AwayClearCause?) -> String {
+        switch cause {
+        case .device:
+            return "Trusted device reconnected; countdown canceled"
+        case .network:
+            return "Trusted network reconnected; countdown canceled"
+        case .disabled:
+            return "Away mode turned off; countdown canceled"
+        case .paused:
+            return "Away mode paused; countdown canceled"
+        case .other, nil:
+            return "Away mode ended; countdown canceled"
+        }
+    }
+
+    private var isAwayCountdown: Bool {
+        if case .countdown(_, _, let awayReason) = mode {
+            return awayReason != nil
+        }
+        return false
+    }
+
+    private func currentSchedule(idle: TimeInterval) -> LockSchedule {
+        let away = awaySource?.awayState ?? .notAway
+        awayStartIdle = AwaySchedule.updatedStartIdle(previous: awayStartIdle, idle: idle, isAway: away.isAway)
+        return AwaySchedule.schedule(
+            normalDelay: settings.lockDelaySeconds,
+            normalCountdown: settings.countdownSeconds,
+            awayDelay: settings.awayLockDelaySeconds,
+            awayCountdown: settings.awayCountdownSeconds,
+            awayReason: away.isAway ? (away.reason ?? "Away") : nil,
+            awayStartIdle: awayStartIdle
+        )
     }
 
     private func testTick(deadline: Date) {
@@ -360,6 +515,7 @@ public final class IdleMonitor {
             logger.log("Host session unlocked; monitoring rearmed")
             mode = .normal
             state = .active
+            awaySource?.recordUnlock()
             schedule(after: 0.25)
         }
     }
@@ -472,6 +628,7 @@ public final class IdleMonitor {
         logger.log("Host session unlocked; monitoring rearmed")
         mode = .normal
         state = .active
+        awaySource?.recordUnlock()
         schedule(after: 0.25)
     }
 

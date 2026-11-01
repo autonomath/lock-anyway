@@ -1,12 +1,6 @@
 import AppKit
 import SwiftUI
 
-private final class BatteryFirstMouseHostingView<Content: View>: NSHostingView<Content> {
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-        true
-    }
-}
-
 public final class BatteryAlertOverlayController {
     fileprivate final class AlertModel: ObservableObject {
         @Published var content: BatteryAlertContent
@@ -105,66 +99,17 @@ public final class BatteryAlertOverlayController {
     }
 
     private func makePanel<Content: View>(frame: NSRect, screen: NSScreen, rootView: Content) -> NSPanel {
-        let panel = NSPanel(
-            contentRect: NSRect(origin: .zero, size: frame.size),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false,
-            screen: screen
-        )
-        panel.setFrame(frame, display: true)
-        panel.isFloatingPanel = true
-        panel.level = .screenSaver
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        panel.backgroundColor = .clear
-        panel.isOpaque = false
-        panel.hasShadow = false
-        panel.hidesOnDeactivate = false
-        panel.isReleasedWhenClosed = false
-        panel.ignoresMouseEvents = false
-
-        let container = NSView(frame: NSRect(origin: .zero, size: frame.size))
-        container.autoresizingMask = [.width, .height]
-        let hostingView = BatteryFirstMouseHostingView(rootView: rootView)
-        hostingView.frame = container.bounds
-        hostingView.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(hostingView)
-        NSLayoutConstraint.activate([
-            hostingView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            hostingView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            hostingView.topAnchor.constraint(equalTo: container.topAnchor),
-            hostingView.bottomAnchor.constraint(equalTo: container.bottomAnchor)
-        ])
-        panel.contentView = container
+        let panel = OverlayPanel.make(frame: frame, screen: screen)
+        OverlayPanel.host(rootView, in: panel)
         return panel
     }
 
     private func presentPanels() {
-        let newlyVisiblePanels = panels.filter { !$0.isVisible }
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-
-        newlyVisiblePanels.forEach { panel in
-            panel.alphaValue = reduceMotion ? 1 : 0
-        }
-        panels.forEach { $0.orderFrontRegardless() }
-
-        guard !reduceMotion, !newlyVisiblePanels.isEmpty else {
-            return
-        }
-
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.38
-            context.allowsImplicitAnimation = true
-            newlyVisiblePanels.forEach { panel in
-                panel.animator().alphaValue = 1
-            }
-        }
+        OverlayPanel.present(panels)
     }
 }
 
 private enum BatteryAlertStyle {
-    static let cardBackground = Color(red: 0.96, green: 0.96, blue: 0.93)
-
     static func tint(_ level: BatteryAlertLevel) -> Color {
         switch level {
         case .low:
@@ -222,7 +167,7 @@ private struct BatteryCornerCardView: View {
         }
         .padding(.leading, 12)
         .frame(width: cardSize.width, height: cardSize.height)
-        .background(BatteryAlertStyle.cardBackground)
+        .background(OverlayStyle.cardBackground)
         .overlay(alignment: .leading) {
             tint.frame(width: 5)
         }
@@ -307,7 +252,7 @@ private struct BatteryFullScreenView: View {
             }
             .padding(28)
             .frame(width: 560)
-            .background(BatteryAlertStyle.cardBackground)
+            .background(OverlayStyle.cardBackground)
             .overlay(alignment: .top) {
                 tint.frame(height: 5)
             }
@@ -354,18 +299,5 @@ private struct BatteryPercentText: View {
             .font(.system(size: numberSize, weight: .bold, design: .rounded))
             .monospacedDigit()
             .foregroundStyle(color)
-    }
-}
-
-private struct PreviewBadge: View {
-    var body: some View {
-        Text("PREVIEW")
-            .font(.system(size: 10, weight: .bold))
-            .tracking(0.8)
-            .foregroundStyle(Color.black.opacity(0.62))
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background(Color.black.opacity(0.08))
-            .clipShape(Capsule())
     }
 }

@@ -33,7 +33,7 @@ scripts/package-app.sh
 Open this package in Finder:
 
 ```text
-dist/LockAnyway-1.2.0.pkg
+dist/LockAnyway-1.4.0.pkg
 ```
 
 The current package installs:
@@ -55,6 +55,8 @@ If permission was granted to a different copy of the app, remove the duplicate c
 ```text
 /Applications/Lock Anyway.app
 ```
+
+Away mode is off by default. macOS asks for Bluetooth access the first time you open Add Device in Preferences → Away, and asks for Location only when you trust a Wi-Fi network, so Lock Anyway can show its name. Adding an AirTag or SmartTag needs no extra permission.
 
 ## Start At Login
 

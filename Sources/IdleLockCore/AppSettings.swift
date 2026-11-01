@@ -11,9 +11,19 @@ public final class AppSettings: ObservableObject {
         static let soundEnabled = "soundEnabled"
         static let customDelaySeconds = "customDelaySeconds"
         static let batteryAlertsEnabled = "batteryAlertsEnabled"
+        static let awayModeEnabled = "awayModeEnabled"
+        static let awayLockDelaySeconds = "awayLockDelaySeconds"
+        static let awayCountdownSeconds = "awayCountdownSeconds"
+        static let awayDeviceRule = "awayDeviceRule"
+        static let trustedDevices = "trustedDevices"
+        static let trustedNetworks = "trustedNetworks"
     }
 
     private let defaults: UserDefaults
+    /// Set when stored trusted devices or networks could not all be read. The stored data then stays
+    /// untouched until the user edits the list, so a newer app version's entries survive a downgrade.
+    private var preservesStoredDevices = false
+    private var preservesStoredNetworks = false
 
     @Published public private(set) var lockDelaySeconds: TimeInterval
     @Published public private(set) var countdownSeconds: TimeInterval
@@ -23,6 +33,12 @@ public final class AppSettings: ObservableObject {
     @Published public private(set) var soundEnabled: Bool
     @Published public private(set) var customDelaySeconds: TimeInterval
     @Published public private(set) var batteryAlertsEnabled: Bool
+    @Published public private(set) var awayModeEnabled: Bool
+    @Published public private(set) var awayLockDelaySeconds: TimeInterval
+    @Published public private(set) var awayCountdownSeconds: TimeInterval
+    @Published public private(set) var awayDeviceRule: AwayDeviceRule
+    @Published public private(set) var trustedDevices: [TrustedDevice]
+    @Published public private(set) var trustedNetworks: [TrustedNetwork]
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -65,6 +81,19 @@ public final class AppSettings: ObservableObject {
         } else {
             self.batteryAlertsEnabled = defaults.bool(forKey: Key.batteryAlertsEnabled)
         }
+
+        self.awayModeEnabled = defaults.bool(forKey: Key.awayModeEnabled)
+        let storedAwayDelay = defaults.object(forKey: Key.awayLockDelaySeconds) as? TimeInterval
+        self.awayLockDelaySeconds = SettingsValidator.sanitizeAwayDelay(storedAwayDelay ?? AwayDefaults.defaultDelaySeconds)
+        let storedAwayCountdown = defaults.object(forKey: Key.awayCountdownSeconds) as? TimeInterval
+        self.awayCountdownSeconds = SettingsValidator.sanitizeAwayCountdown(storedAwayCountdown ?? AwayDefaults.defaultCountdownSeconds)
+        self.awayDeviceRule = (defaults.string(forKey: Key.awayDeviceRule)).flatMap(AwayDeviceRule.init(rawValue:)) ?? .all
+        let storedDevices = Self.decodeList(TrustedDevice.self, from: defaults.data(forKey: Key.trustedDevices))
+        self.trustedDevices = Self.sanitizedDevices(storedDevices.values)
+        let storedNetworks = Self.decodeList(TrustedNetwork.self, from: defaults.data(forKey: Key.trustedNetworks))
+        self.trustedNetworks = Self.sanitizedNetworks(storedNetworks.values)
+        self.preservesStoredDevices = !storedDevices.isComplete
+        self.preservesStoredNetworks = !storedNetworks.isComplete
         persistAll()
     }
 
@@ -86,6 +115,16 @@ public final class AppSettings: ObservableObject {
             return DurationFormatter.pauseLabel(until: pausedUntil)
         }
         return nil
+    }
+
+    /// The away delay never exceeds the normal delay.
+    public var effectiveAwayDelaySeconds: TimeInterval {
+        AwaySchedule.effectiveDelay(awayDelay: awayLockDelaySeconds, normalDelay: lockDelaySeconds)
+    }
+
+    /// The away countdown always ends before the away delay.
+    public var effectiveAwayCountdownSeconds: TimeInterval {
+        AwaySchedule.effectiveCountdown(awayCountdown: awayCountdownSeconds, awayDelay: awayLockDelaySeconds, normalDelay: lockDelaySeconds)
     }
 
     public func setLockDelaySeconds(_ seconds: TimeInterval) {
@@ -123,6 +162,38 @@ public final class AppSettings: ObservableObject {
         persistAll()
     }
 
+    public func setAwayModeEnabled(_ enabled: Bool) {
+        awayModeEnabled = enabled
+        persistAll()
+    }
+
+    public func setAwayLockDelaySeconds(_ seconds: TimeInterval) {
+        awayLockDelaySeconds = SettingsValidator.sanitizeAwayDelay(seconds)
+        persistAll()
+    }
+
+    public func setAwayCountdownSeconds(_ seconds: TimeInterval) {
+        awayCountdownSeconds = SettingsValidator.sanitizeAwayCountdown(seconds)
+        persistAll()
+    }
+
+    public func setAwayDeviceRule(_ rule: AwayDeviceRule) {
+        awayDeviceRule = rule
+        persistAll()
+    }
+
+    public func setTrustedDevices(_ devices: [TrustedDevice]) {
+        trustedDevices = Self.sanitizedDevices(devices)
+        preservesStoredDevices = false
+        persistAll()
+    }
+
+    public func setTrustedNetworks(_ networks: [TrustedNetwork]) {
+        trustedNetworks = Self.sanitizedNetworks(networks)
+        preservesStoredNetworks = false
+        persistAll()
+    }
+
     public func pause(for seconds: TimeInterval) {
         pausedIndefinitely = false
         pausedUntil = Date().addingTimeInterval(max(1, seconds))
@@ -156,10 +227,84 @@ public final class AppSettings: ObservableObject {
         defaults.set(soundEnabled, forKey: Key.soundEnabled)
         defaults.set(customDelaySeconds, forKey: Key.customDelaySeconds)
         defaults.set(batteryAlertsEnabled, forKey: Key.batteryAlertsEnabled)
+        defaults.set(awayModeEnabled, forKey: Key.awayModeEnabled)
+        defaults.set(awayLockDelaySeconds, forKey: Key.awayLockDelaySeconds)
+        defaults.set(awayCountdownSeconds, forKey: Key.awayCountdownSeconds)
+        defaults.set(awayDeviceRule.rawValue, forKey: Key.awayDeviceRule)
+        if !preservesStoredDevices, let data = try? JSONEncoder().encode(trustedDevices) {
+            defaults.set(data, forKey: Key.trustedDevices)
+        }
+        if !preservesStoredNetworks, let data = try? JSONEncoder().encode(trustedNetworks) {
+            defaults.set(data, forKey: Key.trustedNetworks)
+        }
         if let pausedUntil {
             defaults.set(pausedUntil.timeIntervalSince1970, forKey: Key.pausedUntil)
         } else {
             defaults.removeObject(forKey: Key.pausedUntil)
+        }
+    }
+
+    private struct LossyElement<Value: Decodable>: Decodable {
+        let value: Value?
+
+        init(from decoder: Decoder) throws {
+            value = try? Value(from: decoder)
+        }
+    }
+
+    /// Reads each entry on its own, so one unreadable entry does not lose the rest.
+    private static func decodeList<Value: Decodable>(_ type: Value.Type, from data: Data?) -> (values: [Value], isComplete: Bool) {
+        guard let data else {
+            return ([], true)
+        }
+        guard let elements = try? JSONDecoder().decode([LossyElement<Value>].self, from: data) else {
+            return ([], false)
+        }
+        let values = elements.compactMap(\.value)
+        return (values, values.count == elements.count)
+    }
+
+    private static func sanitizedDevices(_ devices: [TrustedDevice]) -> [TrustedDevice] {
+        var seen = Set<String>()
+        return devices.compactMap { device in
+            var device = device
+            switch device.kind {
+            case .accessory:
+                device.id = device.id.lowercased()
+                device.trackerType = nil
+            case .ble:
+                guard let identifier = UUID(uuidString: device.id) else {
+                    return nil
+                }
+                device.id = identifier.uuidString
+                device.trackerType = nil
+            case .tracker:
+                guard device.trackerType != nil,
+                      device.id.hasPrefix(TrustedDevice.trackerIDPrefix),
+                      let identifier = UUID(uuidString: String(device.id.dropFirst(TrustedDevice.trackerIDPrefix.count)))
+                else {
+                    return nil
+                }
+                device.id = TrustedDevice.trackerIDPrefix + identifier.uuidString
+                device.model = nil
+            }
+            device.name = device.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            device.rangeThreshold = BLERange.clamped(device.rangeThreshold)
+            guard !device.id.isEmpty, !device.name.isEmpty, seen.insert(device.id).inserted else {
+                return nil
+            }
+            return device
+        }
+    }
+
+    private static func sanitizedNetworks(_ networks: [TrustedNetwork]) -> [TrustedNetwork] {
+        var seen = Set<String>()
+        return networks.compactMap { network in
+            guard let mac = MACAddress.normalize(network.gatewayMAC), seen.insert(mac).inserted else {
+                return nil
+            }
+            let label = network.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            return TrustedNetwork(gatewayMAC: mac, label: label.isEmpty ? "Trusted network" : label)
         }
     }
 }

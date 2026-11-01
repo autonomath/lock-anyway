@@ -43,6 +43,9 @@ Quit the old **Idle Lock** menu-bar app and remove `Idle Lock.app` from Applicat
 - Lets you add 15 minutes, 30 minutes, one hour, or two hours.
 - Lets you pause briefly or until manually resumed.
 - Opens the native macOS Lock Screen when the timer expires.
+- Locks sooner when you step away: trust your headphones, iPhone, Apple Watch, AirTag, SmartTag, or home network, and the delay drops to 30 seconds while they're gone.
+- Shows a signal radar of nearby devices, tags, and Wi-Fi networks. Each kind has its own color and slice, distance from the Mac is estimated from signal strength, and each trusted tag shows how long ago it last reported. Add or remove trusted devices right from it, and drag a device's ring to set its range. It opens from the menu bar menu and from the top of the Away tab.
+- Lets you set each trusted device's range as an exact signal strength, from the device's live reading or presets, when you add it or later.
 - Warns you before the battery runs out with alerts at 10%, 5%, and 2% that close when you plug in.
 - Starts at login when enabled.
 
@@ -52,11 +55,13 @@ You set macOS to lock after a few minutes, then leave the desk expecting it to p
 
 Lock Anyway does not care whether the display is awake. It asks one question: **has anyone touched the local keyboard or mouse recently?** If not, it warns you and locks the Mac on your schedule.
 
-It is not a keep-awake app, break timer, proximity lock, or MDM policy tool.
+It is not a keep-awake app, break timer, or MDM policy tool. Trusted devices and networks only change how fast an idle Mac locks; they never lock a Mac that is in use.
 
 ## Privacy
 
 Lock Anyway has no account, analytics, advertising, cloud service, or network feature. It stores only your preferences and local diagnostic logs. Read the [privacy policy](https://autonomath.github.io/lock-anyway/privacy/) or inspect the source.
+
+Away mode is off by default. When you turn it on, Lock Anyway reads the connection state and signal strength of the Bluetooth devices you choose and your router's hardware address. For AirTags, other Find My items, and SmartTags, it reads the anonymous broadcasts tags send to everything nearby; it can't tell whose tag it is or where it has been. While the signal radar is open, it also shows the names and signal strength of other Bluetooth devices nearby, and the signal strength and channel of nearby Wi-Fi networks from the list macOS already keeps. macOS asks for Bluetooth access when you add a device, and for Location only to show a Wi-Fi network's name.
 
 Lock requests target the Mac's local login session. The app confirms the host lock before completing an idle cycle and suppresses automatic retries if macOS does not confirm it, so a focused remote-desktop window cannot receive a repeated lock shortcut.
 
@@ -72,6 +77,12 @@ Run the self-test suite:
 
 ```sh
 swift run IdleLockSelfTest
+```
+
+Add the Bluetooth smoke checks, which use this Mac's Bluetooth:
+
+```sh
+IDLELOCK_SELFTEST_BLUETOOTH=1 swift run IdleLockSelfTest
 ```
 
 Reload the canonical development installation:

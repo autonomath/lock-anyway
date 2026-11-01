@@ -25,9 +25,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private let launchAgent: LaunchAgentService
     private let monitor: IdleMonitor
     private let batteryMonitor: BatteryAlertMonitor
+    private let awayMonitor: AwayMonitor
     private var menuController: MenuController?
     private var preferencesWindow: PreferencesWindowController?
     private var logWindow: LogWindowController?
+    private var radarWindow: RadarWindowController?
+    private let awayNotice = AwayNoticeController()
 
     override init() {
         self.settings = AppSettings()
@@ -48,6 +51,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             overlay: BatteryAlertOverlayController(),
             logger: logger
         )
+        self.awayMonitor = AwayMonitor(settings: settings, logger: logger)
         super.init()
     }
 
@@ -61,20 +65,27 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         logWindow = LogWindowController(logger: logger)
+        radarWindow = RadarWindowController(awayMonitor: awayMonitor)
         preferencesWindow = PreferencesWindowController(
             settings: settings,
             monitor: monitor,
             batteryMonitor: batteryMonitor,
+            awayMonitor: awayMonitor,
             launchAgent: launchAgent,
             logger: logger,
-            showLog: { [weak self] in self?.logWindow?.show() }
+            showLog: { [weak self] in self?.logWindow?.show() },
+            showRadar: { [weak self] in self?.radarWindow?.show() },
+            previewAway: { [weak self] in self?.previewAwayAlert() }
         )
 
         menuController = MenuController(
             settings: settings,
             monitor: monitor,
             lockService: lockService,
-            showPreferences: { [weak self] in self?.preferencesWindow?.show() }
+            awayMonitor: awayMonitor,
+            showPreferences: { [weak self] section in self?.preferencesWindow?.show(section: section) },
+            showRadar: { [weak self] in self?.radarWindow?.show() },
+            showLog: { [weak self] in self?.logWindow?.show() }
         )
 
         installAutomationObservers()
@@ -84,12 +95,29 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.batteryMonitor.updateLockState(state)
         }
 
+        monitor.awaySource = awayMonitor
+        awayMonitor.onAwayChange = { [weak self] change in
+            self?.monitor.awayStatusDidChange(change)
+            self?.menuController?.refresh()
+        }
+        awayMonitor.onStatusChange = { [weak self] in
+            self?.menuController?.refresh()
+        }
+        awayMonitor.onNotice = { [weak self] event in
+            self?.awayNotice.handle(event)
+        }
+        awayNotice.onPause = { [weak self] in
+            self?.awayMonitor.pauseUntilSignalReturns()
+            self?.monitor.refreshSoon()
+        }
+
         if settings.startAtLogin {
             launchAgent.installForCurrentAppIfPossible()
         }
 
         monitor.start()
         batteryMonitor.start()
+        awayMonitor.start()
         showFirstRunAccessibilityPromptIfNeeded()
     }
 
@@ -97,13 +125,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         logger.log("Lock Anyway terminating")
         monitor.stop()
         batteryMonitor.stop()
+        awayMonitor.stop()
     }
 
     private func installAutomationObservers() {
         let center = DistributedNotificationCenter.default()
         center.addObserver(
             self,
-            selector: #selector(showPreferencesForAutomation),
+            selector: #selector(showPreferencesForAutomation(_:)),
             name: Notification.Name("com.user.IdleLock.showPreferences"),
             object: nil,
             suspensionBehavior: .deliverImmediately
@@ -122,19 +151,66 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             object: nil,
             suspensionBehavior: .deliverImmediately
         )
+        center.addObserver(
+            self,
+            selector: #selector(showRadarForAutomation),
+            name: Notification.Name("com.user.IdleLock.showRadar"),
+            object: nil,
+            suspensionBehavior: .deliverImmediately
+        )
+        center.addObserver(
+            self,
+            selector: #selector(previewAwayAlertForAutomation),
+            name: Notification.Name("com.user.IdleLock.previewAwayAlert"),
+            object: nil,
+            suspensionBehavior: .deliverImmediately
+        )
     }
 
-    @objc private func showPreferencesForAutomation() {
-        preferencesWindow?.show()
+    @objc private func showPreferencesForAutomation(_ notification: Notification) {
+        let section = (notification.object as? String).flatMap(PreferencesSection.init(rawValue:))
+        preferencesWindow?.show(section: section)
     }
 
     @objc private func testCountdownForAutomation() {
         monitor.testCountdown()
     }
 
+    @objc private func showRadarForAutomation() {
+        radarWindow?.show()
+    }
+
     @objc private func previewBatteryAlertForAutomation(_ notification: Notification) {
         let threshold = (notification.object as? String).flatMap { Int($0) } ?? BatteryAlertLevel.veryLow.threshold
         batteryMonitor.preview(BatteryAlertLevel(rawValue: threshold) ?? .veryLow)
+    }
+
+    @objc private func previewAwayAlertForAutomation() {
+        previewAwayAlert()
+    }
+
+    /// Shows the away card for the first trusted device, then the away countdown, without locking.
+    private func previewAwayAlert() {
+        let device = settings.trustedDevices.first
+        let reason: String
+        let symbol: String?
+        if let device {
+            reason = device.awayReason
+            symbol = device.symbol
+        } else if !settings.trustedNetworks.isEmpty {
+            reason = AwayPolicy.networkReason
+            symbol = "wifi.slash"
+        } else {
+            reason = AwayPolicy.multipleDevicesReason
+            symbol = nil
+        }
+        var notice = AwayNotice.away(reason: reason, symbol: symbol, awayDelay: settings.effectiveAwayDelaySeconds)
+        notice.isPreview = true
+        awayNotice.show(notice)
+        logger.log("Previewing the away alert (\(reason))")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            self?.monitor.testAwayCountdown(reason: reason, symbol: symbol)
+        }
     }
 
     private func showFirstRunAccessibilityPromptIfNeeded() {

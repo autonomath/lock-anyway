@@ -1,18 +1,15 @@
 import AppKit
 import SwiftUI
 
-private final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-        true
-    }
-}
-
 public final class CountdownOverlayController {
     fileprivate final class OverlayModel: ObservableObject {
         @Published var title: String
         @Published var detail: String
         @Published var remainingSeconds: Int
         @Published var showsRemaining: Bool
+        /// What is missing, such as "AirTag not nearby", for an away countdown. Nil for a normal countdown.
+        @Published var awayReason: String?
+        @Published var awaySymbol: String?
 
         init(title: String, detail: String, remainingSeconds: Int, showsRemaining: Bool) {
             self.title = title
@@ -38,17 +35,35 @@ public final class CountdownOverlayController {
     public var onDisable: (() -> Void)?
     public var onDismiss: (() -> Void)?
     public var onEdgeDismiss: (() -> Void)?
+    /// Pause Away Mode, shown only on an away countdown.
+    public var onPauseAway: (() -> Void)?
 
     public init() {}
 
-    public func showCountdown(remainingSeconds: Int) {
+    private static let countdownInstruction = "Move mouse or press any key to stay unlocked, or choose extra time."
+
+    /// Shows the countdown. An away countdown passes what is missing, which becomes the headline.
+    public func showCountdown(remainingSeconds: Int, reason: String? = nil, symbol: String? = nil) {
         model.title = "Locking this Mac in \(remainingSeconds) seconds"
-        model.detail = "Move mouse or press any key to stay unlocked, or choose extra time."
+        model.detail = Self.countdownInstruction
+        model.awayReason = reason.flatMap { $0.isEmpty ? nil : $0 }
+        model.awaySymbol = symbol
         model.remainingSeconds = remainingSeconds
         model.showsRemaining = true
         ensurePanels()
         startEventMonitors()
         presentPanels()
+    }
+
+    public func updateReason(_ reason: String?, symbol: String? = nil) {
+        let reason = reason.flatMap { $0.isEmpty ? nil : $0 }
+        guard model.showsRemaining, model.awayReason != reason || model.awaySymbol != symbol else {
+            return
+        }
+        withAnimation(.easeInOut(duration: 0.2)) {
+            model.awayReason = reason
+            model.awaySymbol = symbol
+        }
     }
 
     public func updateCountdown(remainingSeconds: Int) {
@@ -65,6 +80,8 @@ public final class CountdownOverlayController {
     public func showPostponed(message: String = "Lock postponed", detail: String = "Choose extra time or let this close automatically.") {
         model.title = message
         model.detail = detail
+        model.awayReason = nil
+        model.awaySymbol = nil
         model.remainingSeconds = 0
         model.showsRemaining = false
         ensurePanels()
@@ -75,6 +92,8 @@ public final class CountdownOverlayController {
     public func showTestComplete() {
         model.title = "Countdown test complete"
         model.detail = "The test did not lock this Mac."
+        model.awayReason = nil
+        model.awaySymbol = nil
         model.remainingSeconds = 0
         model.showsRemaining = false
         ensurePanels()
@@ -194,25 +213,7 @@ public final class CountdownOverlayController {
     }
 
     private func presentPanels() {
-        let newlyVisiblePanels = panels.filter { !$0.isVisible }
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-
-        newlyVisiblePanels.forEach { panel in
-            panel.alphaValue = reduceMotion ? 1 : 0
-        }
-        panels.forEach { $0.orderFrontRegardless() }
-
-        guard !reduceMotion, !newlyVisiblePanels.isEmpty else {
-            return
-        }
-
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.38
-            context.allowsImplicitAnimation = true
-            newlyVisiblePanels.forEach { panel in
-                panel.animator().alphaValue = 1
-            }
-        }
+        OverlayPanel.present(panels)
     }
 
     private func ensurePanels() {
@@ -221,46 +222,15 @@ public final class CountdownOverlayController {
         }
 
         panels = NSScreen.screens.map { screen in
-            let panel = NSPanel(
-                contentRect: NSRect(origin: .zero, size: screen.frame.size),
-                styleMask: [.borderless, .nonactivatingPanel],
-                backing: .buffered,
-                defer: false,
-                screen: screen
-            )
-            panel.setFrame(screen.frame, display: true)
-            panel.isFloatingPanel = true
-            panel.level = .screenSaver
-            panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-            panel.backgroundColor = .clear
-            panel.isOpaque = false
-            panel.hasShadow = false
-            panel.hidesOnDeactivate = false
-            panel.isReleasedWhenClosed = false
-            panel.ignoresMouseEvents = false
+            let panel = OverlayPanel.make(frame: screen.frame, screen: screen)
             panel.acceptsMouseMovedEvents = true
-
-            let view = CountdownOverlayView(
+            OverlayPanel.host(CountdownOverlayView(
                 model: model,
                 onSnooze: { [weak self] seconds in self?.onSnooze?(seconds) },
                 onDisable: { [weak self] in self?.onDisable?() },
-                onDismiss: { [weak self] in self?.onDismiss?() }
-            )
-
-            let container = NSView(frame: NSRect(origin: .zero, size: screen.frame.size))
-            container.autoresizingMask = [.width, .height]
-            let hostingView = FirstMouseHostingView(rootView: view)
-            hostingView.frame = container.bounds
-            hostingView.autoresizingMask = [.width, .height]
-            hostingView.translatesAutoresizingMaskIntoConstraints = false
-            container.addSubview(hostingView)
-            NSLayoutConstraint.activate([
-                hostingView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-                hostingView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-                hostingView.topAnchor.constraint(equalTo: container.topAnchor),
-                hostingView.bottomAnchor.constraint(equalTo: container.bottomAnchor)
-            ])
-            panel.contentView = container
+                onDismiss: { [weak self] in self?.onDismiss?() },
+                onPauseAway: { [weak self] in self?.onPauseAway?() }
+            ), in: panel)
             return panel
         }
     }
@@ -271,6 +241,7 @@ private struct CountdownOverlayView: View {
     let onSnooze: (TimeInterval) -> Void
     let onDisable: () -> Void
     let onDismiss: () -> Void
+    let onPauseAway: () -> Void
     private let buttonColumns = [
         GridItem(.fixed(150), spacing: 10),
         GridItem(.fixed(150), spacing: 10),
@@ -289,17 +260,40 @@ private struct CountdownOverlayView: View {
 
             VStack(spacing: 18) {
                 VStack(spacing: 10) {
-                    AnimatedCountdownTitle(
-                        title: model.title,
-                        remainingSeconds: model.remainingSeconds,
-                        animatesNumber: model.showsRemaining
-                    )
+                    if let reason = model.awayReason {
+                        HStack(spacing: 12) {
+                            AwaySymbolBadge(symbol: model.awaySymbol, size: 40)
+                            Text(reason)
+                                .font(.system(size: 30, weight: .bold))
+                                .foregroundStyle(.black)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.7)
+                        }
+                        AnimatedCountdownTitle(
+                            title: model.title,
+                            remainingSeconds: model.remainingSeconds,
+                            animatesNumber: model.showsRemaining,
+                            size: 20,
+                            color: Color.black.opacity(0.72)
+                        )
+                    } else {
+                        AnimatedCountdownTitle(
+                            title: model.title,
+                            remainingSeconds: model.remainingSeconds,
+                            animatesNumber: model.showsRemaining
+                        )
+                    }
                     if model.showsRemaining {
-                        AnimatedCountdownNumber(value: model.remainingSeconds)
+                        AnimatedCountdownNumber(
+                            value: model.remainingSeconds,
+                            color: model.awayReason == nil ? AwayAlertStyle.countdownBlue : AwayAlertStyle.tint
+                        )
                     }
                     Text(model.detail)
                         .font(.system(size: 16, weight: .regular))
                         .foregroundStyle(Color.black.opacity(0.74))
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 LazyVGrid(columns: buttonColumns, spacing: 10) {
@@ -333,23 +327,49 @@ private struct CountdownOverlayView: View {
                     }
                 }
 
-                Button("Disable Locking") {
-                    onDisable()
+                HStack(spacing: 10) {
+                    if model.awayReason != nil {
+                        Button {
+                            onPauseAway()
+                        } label: {
+                            Text("Pause Away Mode")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 180, height: 42)
+                                .background(AwayAlertStyle.tint)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .stroke(Color.white.opacity(0.24), lineWidth: 1)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .help("Use the normal delay until it\u{2019}s back")
+                    }
+
+                    Button("Disable Locking") {
+                        onDisable()
+                    }
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.14, green: 0.18, blue: 0.24))
+                    .frame(width: 180, height: 42)
+                    .background(Color(red: 0.89, green: 0.92, blue: 0.95))
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .stroke(Color.black.opacity(0.16), lineWidth: 1)
+                    )
+                    .buttonStyle(.plain)
                 }
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(Color(red: 0.14, green: 0.18, blue: 0.24))
-                .frame(width: 180, height: 42)
-                .background(Color(red: 0.89, green: 0.92, blue: 0.95))
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .stroke(Color.black.opacity(0.16), lineWidth: 1)
-                )
-                .buttonStyle(.plain)
             }
             .padding(28)
             .frame(width: 720)
-            .background(Color(red: 0.96, green: 0.96, blue: 0.93))
+            .background(OverlayStyle.cardBackground)
+            .overlay(alignment: .top) {
+                if model.awayReason != nil {
+                    AwayAlertStyle.tint.frame(height: 6)
+                }
+            }
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -365,6 +385,8 @@ private struct AnimatedCountdownTitle: View {
     let title: String
     let remainingSeconds: Int
     let animatesNumber: Bool
+    var size: CGFloat = 28
+    var color: Color = .black
 
     @ViewBuilder
     var body: some View {
@@ -380,13 +402,14 @@ private struct AnimatedCountdownTitle: View {
 
     private var titleText: some View {
         Text(title)
-            .font(.system(size: 28, weight: .semibold))
-            .foregroundStyle(.black)
+            .font(.system(size: size, weight: .semibold))
+            .foregroundStyle(color)
     }
 }
 
 private struct AnimatedCountdownNumber: View {
     let value: Int
+    let color: Color
 
     @ViewBuilder
     var body: some View {
@@ -406,7 +429,7 @@ private struct AnimatedCountdownNumber: View {
         Text("\(value)")
             .font(.system(size: 76, weight: .bold, design: .rounded))
             .monospacedDigit()
-            .foregroundStyle(Color(red: 0.04, green: 0.19, blue: 0.42))
+            .foregroundStyle(color)
     }
 }
 

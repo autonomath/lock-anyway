@@ -13,6 +13,7 @@ contents_dir="$app_dir/Contents"
 macos_dir="$contents_dir/MacOS"
 resources_dir="$contents_dir/Resources"
 icon_src="$repo_dir/Resources/AppIcon.icns"
+entitlements="$repo_dir/Resources/LockAnyway.entitlements"
 
 if [[ ! -f "$icon_src" ]]; then
   swift "$repo_dir/scripts/generate-app-icon.swift" >&2
@@ -35,12 +36,12 @@ if command -v codesign >/dev/null 2>&1; then
   fi
 
   if [[ -n "$sign_identity" ]]; then
-    if ! codesign --force --deep --options runtime --timestamp --sign "$sign_identity" "$app_dir" >&2; then
-      codesign --force --deep --options runtime --sign "$sign_identity" "$app_dir" >&2
+    if ! codesign --force --deep --options runtime --timestamp --entitlements "$entitlements" --sign "$sign_identity" "$app_dir" >&2; then
+      codesign --force --deep --options runtime --entitlements "$entitlements" --sign "$sign_identity" "$app_dir" >&2
     fi
   else
     echo "No Developer ID Application identity found; using ad-hoc signing." >&2
-    codesign --force --deep --sign - "$app_dir" >&2
+    codesign --force --deep --entitlements "$entitlements" --sign - "$app_dir" >&2
   fi
 fi
 
