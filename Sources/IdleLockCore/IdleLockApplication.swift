@@ -2,21 +2,20 @@ import AppKit
 import Foundation
 
 public enum IdleLockApplication {
+    @MainActor
     public static func main() {
         let app = NSApplication.shared
         let delegate = AppDelegate()
-        Retainer.shared.delegate = delegate
         app.delegate = delegate
         app.setActivationPolicy(.accessory)
-        app.run()
+        // NSApplication holds its delegate weakly.
+        withExtendedLifetime(delegate) {
+            app.run()
+        }
     }
 }
 
-private final class Retainer {
-    static let shared = Retainer()
-    var delegate: AppDelegate?
-}
-
+@MainActor
 private final class AppDelegate: NSObject, NSApplicationDelegate {
     private let settings: AppSettings
     private let logger: IdleLockLogger
@@ -107,7 +106,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             self?.awayNotice.handle(event)
         }
         awayNotice.onPause = { [weak self] in
-            self?.awayMonitor.pauseUntilSignalReturns()
+            self?.awayMonitor.pauseUntilLocked()
             self?.monitor.refreshSoon()
         }
 
@@ -128,8 +127,27 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         awayMonitor.stop()
     }
 
+    /// Defaults key that turns on the development automation notifications. Read at launch.
+    static let automationHooksKey = "automationHooksEnabled"
+
+    /// Distributed notifications that let scripts drive the app. Any app on this Mac can post them, so only
+    /// showMenu, for people whose menu bar manager hides the icon, is always on. The others start countdowns,
+    /// open windows, or start a full Bluetooth scan, so they need
+    /// `defaults write com.user.IdleLock automationHooksEnabled -bool YES` and a restart.
     private func installAutomationObservers() {
         let center = DistributedNotificationCenter.default()
+        center.addObserver(
+            self,
+            selector: #selector(showMenuForAutomation(_:)),
+            name: Notification.Name("com.user.IdleLock.showMenu"),
+            object: nil,
+            suspensionBehavior: .deliverImmediately
+        )
+
+        guard UserDefaults.standard.bool(forKey: Self.automationHooksKey) else {
+            return
+        }
+        logger.log("Development automation notifications are on (\(Self.automationHooksKey))")
         center.addObserver(
             self,
             selector: #selector(showPreferencesForAutomation(_:)),
@@ -187,6 +205,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func previewAwayAlertForAutomation() {
         previewAwayAlert()
+    }
+
+    /// Opens the menu bar menu. The object, if any, is how many seconds to keep it open.
+    @objc private func showMenuForAutomation(_ notification: Notification) {
+        let seconds = (notification.object as? String).flatMap(TimeInterval.init)
+        // Opening the menu waits until it closes, so it runs after this notification is handled.
+        DispatchQueue.main.async { [weak self] in
+            self?.menuController?.open(closingAfter: seconds)
+        }
     }
 
     /// Shows the away card for the first trusted device, then the away countdown, without locking.

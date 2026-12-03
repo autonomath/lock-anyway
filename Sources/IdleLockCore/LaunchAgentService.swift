@@ -1,14 +1,14 @@
 import Foundation
 
-public final class LaunchAgentService {
-    public static let label = "com.user.idle-lock"
+final class LaunchAgentService {
+    static let label = "com.user.idle-lock"
 
-    public let plistURL: URL
-    public let defaultInstalledAppURL: URL
-    public let defaultInstalledExecutableURL: URL
+    let plistURL: URL
+    let defaultInstalledAppURL: URL
+    let defaultInstalledExecutableURL: URL
     private let logger: IdleLockLogger
 
-    public init(logger: IdleLockLogger) {
+    init(logger: IdleLockLogger) {
         let home = FileManager.default.homeDirectoryForCurrentUser
         self.plistURL = home.appendingPathComponent("Library/LaunchAgents/\(Self.label).plist")
         self.defaultInstalledAppURL = URL(fileURLWithPath: "/Applications/Lock Anyway.app")
@@ -16,7 +16,7 @@ public final class LaunchAgentService {
         self.logger = logger
     }
 
-    public func installLaunchAgent(loadNow: Bool = false, executableURL: URL? = nil) throws {
+    func installLaunchAgent(loadNow: Bool = false, executableURL: URL? = nil) throws {
         let targetExecutableURL = executableURL ?? currentExecutableURL()
         guard FileManager.default.isExecutableFile(atPath: targetExecutableURL.path) else {
             throw IdleLockError.launchAgentInstallFailed(
@@ -50,7 +50,7 @@ public final class LaunchAgentService {
         }
     }
 
-    public func disableLaunchAgent() throws {
+    func disableLaunchAgent() throws {
         _ = try? runLaunchctl(["disable", serviceTarget()])
         if FileManager.default.fileExists(atPath: plistURL.path) {
             try FileManager.default.removeItem(at: plistURL)
@@ -58,7 +58,7 @@ public final class LaunchAgentService {
         logger.log("LaunchAgent disabled")
     }
 
-    public func installForCurrentAppIfPossible(loadNow: Bool = false) {
+    func installForCurrentAppIfPossible(loadNow: Bool = false) {
         do {
             try installLaunchAgent(loadNow: loadNow, executableURL: currentExecutableURL())
         } catch {

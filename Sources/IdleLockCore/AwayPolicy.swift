@@ -218,7 +218,7 @@ public enum AwaySuspension: Equatable {
     case canceledCountdowns
     /// Someone unlocked this Mac while away mode was on, so the missing device is not a sign of absence.
     case unlocked(reason: String)
-    /// The user chose Pause Away Mode.
+    /// The user chose Pause Away Mode. It holds until this Mac next locks, since a flickering signal would end it in minutes.
     case paused(reason: String)
 }
 
@@ -258,10 +258,23 @@ public struct AwayNagGuard: Equatable {
         return true
     }
 
-    /// A signal came back, so the readings are trustworthy again.
+    /// A signal came back, so the readings are trustworthy again. A user pause keeps going until the next lock.
     public mutating func signalBecamePresent() {
         cancelTimes.removeAll()
+        if case .paused = suspension {
+            return
+        }
         suspension = nil
+    }
+
+    /// This Mac locked. Ends a user pause; returns true when one was ended.
+    @discardableResult
+    public mutating func macLocked() -> Bool {
+        guard case .paused = suspension else {
+            return false
+        }
+        suspension = nil
+        return true
     }
 }
 
@@ -335,17 +348,23 @@ public enum AwaySchedule {
         max(0, min(current, awayRemaining))
     }
 
-    /// Leaving shortens a running countdown to the away schedule but never lengthens it. Coming back cancels
-    /// an away countdown, unless the normal schedule would also be counting down at this idle time.
+    /// A trusted device or network coming back cancels an away countdown, even if away mode stays on for
+    /// another reason. Leaving shortens a running countdown to the away schedule but never lengthens it.
+    /// Away mode ending for another reason cancels an away countdown, unless the normal schedule would also
+    /// be counting down at this idle time.
     public static func countdownAdjustment(
         isAway: Bool,
         countdownWasAway: Bool,
+        cameBack: Bool,
         remaining: TimeInterval,
         idle: TimeInterval,
         schedule: LockSchedule,
         normalDelay: TimeInterval,
         normalCountdown: TimeInterval
     ) -> CountdownAdjustment {
+        if countdownWasAway, cameBack {
+            return .cancel
+        }
         if isAway {
             let shortened = shortenedRemaining(current: remaining, awayRemaining: max(0, schedule.delaySeconds - idle))
             if CountdownClock.displaySeconds(remaining: shortened) < CountdownClock.displaySeconds(remaining: remaining) {

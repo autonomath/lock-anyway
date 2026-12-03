@@ -20,6 +20,8 @@ public final class CountdownOverlayController {
     }
 
     private var panels: [NSPanel] = []
+    /// Each panel's card, in SwiftUI's top-left coordinates, for telling whether the pointer is on it.
+    private var cardFrames: [ObjectIdentifier: CGRect] = [:]
     private var localKeyMonitor: Any?
     private var globalKeyMonitor: Any?
     private var localMouseMonitor: Any?
@@ -77,11 +79,10 @@ public final class CountdownOverlayController {
         }
     }
 
+    /// Keeps the away headline and the number's space, so the buttons stay under a cursor already reaching for them.
     public func showPostponed(message: String = "Lock postponed", detail: String = "Choose extra time or let this close automatically.") {
         model.title = message
         model.detail = detail
-        model.awayReason = nil
-        model.awaySymbol = nil
         model.remainingSeconds = 0
         model.showsRemaining = false
         ensurePanels()
@@ -90,21 +91,30 @@ public final class CountdownOverlayController {
     }
 
     public func showTestComplete() {
-        model.title = "Countdown test complete"
-        model.detail = "The test did not lock this Mac."
+        // A test leaves away mode alone, so it drops the away headline and its Pause Away Mode button.
         model.awayReason = nil
         model.awaySymbol = nil
-        model.remainingSeconds = 0
-        model.showsRemaining = false
-        ensurePanels()
-        startEventMonitors()
-        presentPanels()
+        showPostponed(message: "Countdown test complete", detail: "The test did not lock this Mac.")
     }
 
     public func hide() {
         stopEventMonitors()
         panels.forEach { $0.orderOut(nil) }
         panels.removeAll()
+        cardFrames.removeAll()
+    }
+
+    /// True while the pointer is over the card, so a postponed card waits for someone reaching for extra time.
+    public var isPointerOverCard: Bool {
+        let mouse = NSEvent.mouseLocation
+        return panels.contains { panel in
+            cardFrames[ObjectIdentifier(panel)].map { Self.card($0, in: panel.frame, contains: mouse) } ?? false
+        }
+    }
+
+    /// The card frame is measured from the panel's top left; the mouse is in screen points from the bottom left.
+    public static func card(_ card: CGRect, in panelFrame: NSRect, contains mouse: NSPoint) -> Bool {
+        card.contains(CGPoint(x: mouse.x - panelFrame.minX, y: panelFrame.maxY - mouse.y))
     }
 
     private func startEventMonitors() {
@@ -229,7 +239,12 @@ public final class CountdownOverlayController {
                 onSnooze: { [weak self] seconds in self?.onSnooze?(seconds) },
                 onDisable: { [weak self] in self?.onDisable?() },
                 onDismiss: { [weak self] in self?.onDismiss?() },
-                onPauseAway: { [weak self] in self?.onPauseAway?() }
+                onPauseAway: { [weak self] in self?.onPauseAway?() },
+                onCardFrame: { [weak self, weak panel] frame in
+                    if let panel {
+                        self?.cardFrames[ObjectIdentifier(panel)] = frame
+                    }
+                }
             ), in: panel)
             return panel
         }
@@ -242,6 +257,7 @@ private struct CountdownOverlayView: View {
     let onDisable: () -> Void
     let onDismiss: () -> Void
     let onPauseAway: () -> Void
+    let onCardFrame: (CGRect) -> Void
     private let buttonColumns = [
         GridItem(.fixed(150), spacing: 10),
         GridItem(.fixed(150), spacing: 10),
@@ -271,7 +287,6 @@ private struct CountdownOverlayView: View {
                         }
                         AnimatedCountdownTitle(
                             title: model.title,
-                            remainingSeconds: model.remainingSeconds,
                             animatesNumber: model.showsRemaining,
                             size: 20,
                             color: Color.black.opacity(0.72)
@@ -279,16 +294,16 @@ private struct CountdownOverlayView: View {
                     } else {
                         AnimatedCountdownTitle(
                             title: model.title,
-                            remainingSeconds: model.remainingSeconds,
                             animatesNumber: model.showsRemaining
                         )
                     }
-                    if model.showsRemaining {
-                        AnimatedCountdownNumber(
-                            value: model.remainingSeconds,
-                            color: model.awayReason == nil ? AwayAlertStyle.countdownBlue : AwayAlertStyle.tint
-                        )
-                    }
+                    // Hidden instead of removed: removing it moved the buttons about 50 points mid-click.
+                    AnimatedCountdownNumber(
+                        value: model.remainingSeconds,
+                        color: model.awayReason == nil ? AwayAlertStyle.countdownBlue : AwayAlertStyle.tint
+                    )
+                    .opacity(model.showsRemaining ? 1 : 0)
+                    .accessibilityHidden(!model.showsRemaining)
                     Text(model.detail)
                         .font(.system(size: 16, weight: .regular))
                         .foregroundStyle(Color.black.opacity(0.74))
@@ -376,6 +391,7 @@ private struct CountdownOverlayView: View {
                     .stroke(Color.black.opacity(0.20), lineWidth: 1)
             )
             .shadow(color: .black.opacity(0.45), radius: 26, x: 0, y: 14)
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { onCardFrame($0) }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
     }
@@ -383,7 +399,6 @@ private struct CountdownOverlayView: View {
 
 private struct AnimatedCountdownTitle: View {
     let title: String
-    let remainingSeconds: Int
     let animatesNumber: Bool
     var size: CGFloat = 28
     var color: Color = .black

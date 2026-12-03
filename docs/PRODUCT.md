@@ -33,7 +33,7 @@ The public app ships as:
 - Bundle id: `com.user.IdleLock`
 - Executable: `IdleLock`
 - LaunchAgent: `com.user.idle-lock`
-- Log file: `~/Library/Logs/LockAnyway.log`
+- Log file: `~/Library/Logs/LockAnyway.log`, which moves to `LockAnyway.log.1` at 5 MB
 
 Keep the installed app at `/Applications/Lock Anyway.app`. macOS Accessibility permission is sensitive to bundle identity, signing, and app path.
 
@@ -54,7 +54,7 @@ Extra feature: low-battery alerts at 10%, 5%, and 2%. The 10% alert is a corner 
 
 Away mode: off by default. The user trusts paired accessories such as AirPods, nearby devices such as an iPhone or Apple Watch, item trackers such as an AirTag or SmartTag, or networks recognized by their router. When every trusted device is gone (or any one of them, if the user chooses that), or the Mac leaves every trusted network, the idle delay drops to 30 seconds with a 10-second countdown. Keyboard and mouse idle time still decides when to lock. A corner card names what went missing, the away countdown leads with the same reason, and both offer Pause Away Mode. Unlocking the Mac while the device still reads as missing pauses away mode until it is back.
 
-Item trackers: tags broadcast nothing that names their owner and change their Bluetooth identity every 15 minutes, so Lock Anyway follows the tag the user picks from one identity to the next, and after the user comes back accepts the tag that arrives with them. With several tags of one kind nearby, that matching drifts to the wrong tag, so whenever the followed identity is not clearly inside the range edge (5 dB stronger than it), any tag of that kind that is counts as the trusted one. A wrong pick can only keep the normal delay; a missed one would lock a user who is at the desk. It never connects to a tag. A Find My item counts as gone 90 seconds after its last report; a SmartTag, which reports far less often, after 260 seconds.
+Item trackers: tags broadcast nothing that names their owner and change their Bluetooth identity every 15 minutes, so Lock Anyway follows the tag the user picks from one identity to the next, and after the user comes back accepts the tag that arrives with them. With several tags of one kind nearby, that matching drifts to the wrong tag, so whenever the followed identity is not clearly inside the range edge (5 dB stronger than it), any tag of that kind that is counts as the trusted one. A wrong pick can only keep the normal delay; a missed one would lock a user who is at the desk. It never connects to a tag. Each tag's range editor sets how long it may go without a report, from 1:30 to 10 minutes. By default, a Find My item counts as gone 90 seconds after its last report; a SmartTag, which reports far less often, after 260 seconds.
 
 Range: each trusted Bluetooth device or tag has an edge in dBm. It counts as nearby at that signal strength or stronger, and once out of range must read 5 dB stronger to count as nearby again. Devices transmit at different strengths, so the same distance reads differently for each; the user sets the exact edge from -100 to -30 dBm with a slider or 1 dB steps, or holds the device where nearby should end and clicks Set Edge Here, which uses its live signal. Presets remain as shortcuts: Desk (-55 dBm, about 90 cm for a typical device), Near (-60, 1.4 m), Normal (-70, 3.6 m), and Far (-80, 9 m). The editor shows the device's current signal against the edge, and selecting a trusted item in the signal radar draws its own edge as a dashed ring.
 
@@ -82,9 +82,22 @@ Away countdown copy:
 
 > AirPods Pro disconnected. Move mouse or press any key to stay unlocked, or choose extra time.
 
-Away menu status:
+Menu bar menu: the top says what Lock Anyway is doing and the delay that applies right now, next to a colored icon: On (away mode off), You're here, You're away, Looking for your devices, Away mode paused, Paused, Locking in 12 sec, or Needs Accessibility permission.
 
-> Active - locks after 30 sec (away: AirPods Pro disconnected)
+> You're away
+> Locks after 30 sec of inactivity
+
+Pause for (or Resume Locking), Lock after: 10 min, and Lock Now sit right under it. The Away Mode section has its own switch, the rule in one line, and a row for each trusted device and network. Each row's circle is green while it is nearby, yellow while it is out of range and counting down, orange once it is gone, and gray while still checking or while away mode is off. The row gives the signal and, for tags, how long ago they last reported. While away, a Pause Until This Mac Locks button sits under the rows. Away delay, Signal Radar, and Away Settings follow the section.
+
+> Locks after 30 sec of inactivity once both are gone
+>
+> SmartTag: Nearby −58 dBm · heard 12 s ago
+>
+> AirPods Pro: Gone · Not connected
+
+Menu line counting today's automatic locks unlocked within 5 seconds, a sign the user was still at the Mac:
+
+> Locked while you were here today: 2 (no activity 1, AirPods Pro disconnected 1)
 
 Add-time buttons:
 

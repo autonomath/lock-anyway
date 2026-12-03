@@ -31,6 +31,10 @@ public struct PairedAccessory: Equatable, Identifiable {
 
 /// Reads the connection state of paired Bluetooth devices. Create it only after Bluetooth access is
 /// granted, because IOBluetooth calls count as Bluetooth use.
+///
+/// It lives on the main thread because its changes feed SwiftUI through AwayMonitor. IOBluetooth delivers
+/// connect and disconnect notifications on its own queue, so those callbacks hop to the main thread first.
+@MainActor
 public final class PairedAccessoryReader: NSObject {
     public var onChange: (() -> Void)?
     public private(set) var accessories: [PairedAccessory] = []
@@ -38,6 +42,7 @@ public final class PairedAccessoryReader: NSObject {
     /// Reads the signal strength of connected accessories too, for the signal radar.
     public var readsSignal = false
 
+    private let pairedDevices: () -> [IOBluetoothDevice]
     private var timer: Timer?
     private var connectNotification: IOBluetoothUserNotification?
     private var disconnectNotifications: [String: IOBluetoothUserNotification] = [:]
@@ -46,8 +51,16 @@ public final class PairedAccessoryReader: NSObject {
         timer != nil
     }
 
+    /// `pairedDevices` can be replaced so tests run without touching Bluetooth.
+    public init(pairedDevices: @escaping () -> [IOBluetoothDevice] = { (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice]) ?? [] }) {
+        self.pairedDevices = pairedDevices
+        super.init()
+    }
+
     deinit {
-        stop()
+        MainActor.assumeIsolated {
+            stop()
+        }
     }
 
     public func start() {
@@ -60,7 +73,9 @@ public final class PairedAccessoryReader: NSObject {
             selector: #selector(deviceDidConnect(_:device:))
         )
         let timer = Timer(timeInterval: 3, repeats: true) { [weak self] _ in
-            self?.refresh()
+            MainActor.assumeIsolated {
+                self?.refresh()
+            }
         }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
@@ -84,7 +99,7 @@ public final class PairedAccessoryReader: NSObject {
     }
 
     public func refresh() {
-        let devices = (IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice]) ?? []
+        let devices = pairedDevices()
         var result: [PairedAccessory] = []
 
         for device in devices {
@@ -128,21 +143,39 @@ public final class PairedAccessoryReader: NSObject {
         return (-126 ... -1).contains(value) ? value : nil
     }
 
-    @objc private func deviceDidConnect(_ notification: IOBluetoothUserNotification, device: IOBluetoothDevice) {
-        refresh()
+    /// Rereads paired devices on the main thread. Safe to call from any thread.
+    ///
+    /// Version 1.6.0 refreshed on IOBluetooth's queue instead. When Bluetooth came back on after sleep, the main
+    /// thread and that queue each waited on the other while updating SwiftUI, and the app froze until restarted.
+    public nonisolated func connectionsChanged() {
+        DispatchQueue.main.async { [weak self] in
+            self?.refresh()
+        }
     }
 
-    @objc private func deviceDidDisconnect(_ notification: IOBluetoothUserNotification, device: IOBluetoothDevice) {
+    @objc private nonisolated func deviceDidConnect(_ notification: IOBluetoothUserNotification, device: IOBluetoothDevice) {
+        connectionsChanged()
+    }
+
+    @objc private nonisolated func deviceDidDisconnect(_ notification: IOBluetoothUserNotification, device: IOBluetoothDevice) {
+        // Each disconnect notification fires once. Unregistering is safe on IOBluetooth's queue.
         notification.unregister()
-        if let address = device.addressString?.lowercased() {
-            disconnectNotifications[address] = nil
-        }
-        refresh()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-            guard self?.isRunning == true else {
+        let address = device.addressString?.lowercased()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else {
                 return
             }
-            self?.refresh()
+            if let address {
+                self.disconnectNotifications[address] = nil
+            }
+            self.refresh()
+            // macOS can still list the device as connected right after the notification.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self, self.isRunning else {
+                    return
+                }
+                self.refresh()
+            }
         }
     }
 }

@@ -7,7 +7,7 @@ public enum RadarMedium: Equatable {
     case wifi
 }
 
-/// What a dot on the signal radar is. Each kind has its own color and its own section in the list.
+/// What a dot on the signal radar is. Each kind has its own color.
 public enum RadarKind: Int, CaseIterable, Identifiable {
     case findMy
     case smartTag
@@ -20,28 +20,6 @@ public enum RadarKind: Int, CaseIterable, Identifiable {
 
     public var id: Int {
         rawValue
-    }
-
-    /// Section title in the list.
-    public var title: String {
-        switch self {
-        case .findMy:
-            return "AirTags and Find My items"
-        case .smartTag:
-            return "SmartTags"
-        case .wifi:
-            return "Wi-Fi networks"
-        case .phone:
-            return "Phones and watches"
-        case .computer:
-            return "Computers and tablets"
-        case .audio:
-            return "Audio and TV"
-        case .home:
-            return "Smart home"
-        case .other:
-            return "Other devices"
-        }
     }
 
     /// Short legend label.
@@ -356,6 +334,8 @@ public struct RadarBlip: Equatable, Identifiable {
     /// Tags only: when the tag last reported, and how long it may stay quiet before it counts as gone.
     public var lastHeard: Date?
     public var reportWindow: TimeInterval?
+    /// Trusted items only: how long the item may be missing before it counts as gone.
+    public var goneAfter: TimeInterval?
     /// Trusted Bluetooth devices and tags: the signal strength, in dBm, below which they stop counting as nearby.
     public var rangeThreshold: Int?
     public var action: Action?
@@ -375,7 +355,8 @@ public struct RadarBlip: Equatable, Identifiable {
         lastHeard: Date? = nil,
         reportWindow: TimeInterval? = nil,
         rangeThreshold: Int? = nil,
-        action: Action? = nil
+        action: Action? = nil,
+        goneAfter: TimeInterval? = nil
     ) {
         self.id = id
         self.title = title
@@ -392,6 +373,7 @@ public struct RadarBlip: Equatable, Identifiable {
         self.reportWindow = reportWindow
         self.rangeThreshold = rangeThreshold
         self.action = action
+        self.goneAfter = goneAfter
     }
 
     public var meters: Double? {
@@ -770,10 +752,11 @@ public enum SignalRadar {
                 kind: kind,
                 isTrusted: true,
                 isPresent: reading.isPresent ? true : reading.isAway ? false : nil,
-                lastHeard: device.kind == .tracker ? reading.lastHeard : nil,
-                reportWindow: device.kind == .tracker ? device.trackerType?.reportWindow : nil,
-                rangeThreshold: device.kind == .accessory ? nil : device.rangeThreshold,
-                action: .removeDevice(id: device.id)
+                lastHeard: reading.lastHeard,
+                reportWindow: device.reportWindow,
+                rangeThreshold: device.rangeThreshold,
+                action: .removeDevice(id: device.id),
+                goneAfter: device.goneAfter
             ))
         }
 
@@ -803,6 +786,7 @@ public enum SignalRadar {
                     symbol: DeviceKindClassifier.symbol(for: kind, name: name, model: device.model),
                     rssi: device.rssi,
                     kind: kind,
+                    lastHeard: device.lastSeen,
                     action: .addDevice(device)
                 ))
             } else {
@@ -812,7 +796,8 @@ public enum SignalRadar {
                     symbol: kind.symbol,
                     rssi: device.rssi,
                     kind: kind,
-                    isNamed: false
+                    isNamed: false,
+                    lastHeard: device.lastSeen
                 ))
             }
         }

@@ -27,11 +27,15 @@ public struct AwayChange: Equatable {
     public var previous: AwayState
     public var current: AwayState
     public var clearedBy: AwayClearCause?
+    /// A trusted device (.device) or network (.network) that counted as gone is back, even if away mode
+    /// stays on for another reason.
+    public var cameBack: AwayClearCause?
 
-    public init(previous: AwayState, current: AwayState, clearedBy: AwayClearCause?) {
+    public init(previous: AwayState, current: AwayState, clearedBy: AwayClearCause?, cameBack: AwayClearCause? = nil) {
         self.previous = previous
         self.current = current
         self.clearedBy = clearedBy
+        self.cameBack = cameBack
     }
 }
 
@@ -41,8 +45,10 @@ public protocol AwayScheduleSource: AnyObject {
     func recordAwayCountdownCanceledByActivity()
     /// This Mac was unlocked. If away mode is on, the person is here without their trusted device.
     func recordUnlock()
-    /// Uses the normal delay until a trusted device or network comes back.
-    func pauseUntilSignalReturns()
+    /// This Mac locked, which ends a Pause Away Mode.
+    func recordLock()
+    /// Uses the normal delay until this Mac next locks.
+    func pauseUntilLocked()
 }
 
 public struct AwayStatus: Equatable {
@@ -103,7 +109,7 @@ public struct AwayStatusLine: Equatable {
                 detail = "\(reason). \(resumes)"
             case .paused(let reason):
                 title = "Paused"
-                detail = "\(reason). \(resumes)"
+                detail = "\(reason). It resumes the next time this Mac locks."
             }
         } else if status.isAway {
             tone = .away
@@ -250,39 +256,41 @@ public enum AwayNoticeEvent: Equatable {
     case hide
 }
 
-public struct TrustedDeviceRow: Equatable, Identifiable {
-    public var device: TrustedDevice
-    public var statusText: String
-    public var isPresent: Bool
-    public var needsBluetoothAccess: Bool
+struct TrustedDeviceRow: Equatable, Identifiable {
+    var device: TrustedDevice
+    var statusText: String
+    var isPresent: Bool
+    var needsBluetoothAccess: Bool
     /// True once away mode counts the device as gone; false while it is nearby, being searched for, or in its grace period.
-    public var isAway = false
+    var isAway = false
+    /// Where away mode puts the device: nearby, leaving, gone, or still checking. Nil while away mode is off.
+    var presence: AwayDeviceState?
 
-    public var id: String {
+    var id: String {
         device.id
     }
 }
 
-public struct TrustedNetworkRow: Equatable, Identifiable {
-    public var network: TrustedNetwork
-    public var isConnected: Bool
+struct TrustedNetworkRow: Equatable, Identifiable {
+    var network: TrustedNetwork
+    var isConnected: Bool
 
-    public var id: String {
+    var id: String {
         network.gatewayMAC
     }
 }
 
-public struct CurrentNetwork: Equatable {
-    public var gatewayMAC: String
-    public var interfaceName: String
-    public var isTrusted: Bool
+struct CurrentNetwork: Equatable {
+    var gatewayMAC: String
+    var interfaceName: String
+    var isTrusted: Bool
 }
 
-public struct NetworkTrustCandidate: Equatable, Identifiable {
-    public var gatewayMAC: String
-    public var suggestedLabel: String
+struct NetworkTrustCandidate: Equatable, Identifiable {
+    var gatewayMAC: String
+    var suggestedLabel: String
 
-    public var id: String {
+    var id: String {
         gatewayMAC
     }
 }

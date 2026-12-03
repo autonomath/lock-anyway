@@ -5,33 +5,38 @@ import Foundation
 /// Decides whether the user has stepped away, based on trusted Bluetooth devices and trusted networks.
 /// Readers start only while away mode needs them, so Bluetooth and Location are never touched until the
 /// user turns the feature on and picks a device or network.
-public final class AwayMonitor: ObservableObject, AwayScheduleSource {
+///
+/// Main thread only: SwiftUI observes it, and changing it from another thread can freeze the app.
+/// The idle monitor reaches it through AwayScheduleSource, which checks the thread at run time.
+@MainActor
+final class AwayMonitor: ObservableObject, @preconcurrency AwayScheduleSource {
     private struct Reading {
         var observation: PresenceObservation
         var text: String
         var needsBluetoothAccess = false
-        var grace: TimeInterval = AwayDefaults.graceSeconds
+        /// How long the signal may be missing before it counts as gone. Nil uses the device's own "counts as gone after" time.
+        var grace: TimeInterval?
     }
 
-    @Published public private(set) var status = AwayStatus()
+    @Published private(set) var status = AwayStatus()
     /// The rule and today's decision in words. Nil while away mode is off or has nothing to watch.
-    @Published public private(set) var explanation: AwayExplanation?
-    @Published public private(set) var deviceRows: [TrustedDeviceRow] = []
-    @Published public private(set) var networkRows: [TrustedNetworkRow] = []
-    @Published public private(set) var currentNetwork: CurrentNetwork?
-    @Published public private(set) var pickerAccessories: [PairedAccessory] = []
-    @Published public private(set) var pickerNearby: [NearbyBLEDevice] = []
-    @Published public private(set) var pickerTrackers: [NearbyTracker] = []
+    @Published private(set) var explanation: AwayExplanation?
+    @Published private(set) var deviceRows: [TrustedDeviceRow] = []
+    @Published private(set) var networkRows: [TrustedNetworkRow] = []
+    @Published private(set) var currentNetwork: CurrentNetwork?
+    @Published private(set) var pickerAccessories: [PairedAccessory] = []
+    @Published private(set) var pickerNearby: [NearbyBLEDevice] = []
+    @Published private(set) var pickerTrackers: [NearbyTracker] = []
     /// Devices and tags for the signal radar, strongest first. Empty while the radar is closed.
-    @Published public private(set) var radarBlips: [RadarBlip] = []
-    @Published public private(set) var bluetoothNotice: String?
+    @Published private(set) var radarBlips: [RadarBlip] = []
+    @Published private(set) var bluetoothNotice: String?
     /// Wi-Fi network name that became readable after Location access was granted.
-    @Published public private(set) var pendingNetworkName: String?
+    @Published private(set) var pendingNetworkName: String?
 
-    public var onAwayChange: ((AwayChange) -> Void)?
-    public var onStatusChange: (() -> Void)?
+    var onAwayChange: ((AwayChange) -> Void)?
+    var onStatusChange: (() -> Void)?
     /// Tells the user when a trusted device or network goes missing, and when away mode pauses.
-    public var onNotice: ((AwayNoticeEvent) -> Void)?
+    var onNotice: ((AwayNoticeEvent) -> Void)?
 
     private let settings: AppSettings
     private let logger: IdleLockLogger
@@ -41,6 +46,10 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
     private var locationRequester: LocationPermissionRequester?
     private var deviceTrackers: [String: PresenceTracker] = [:]
     private var bleInRange: [String: Bool] = [:]
+    /// When each trusted paired device's name broadcast was last heard, kept after the scanner forgets it.
+    private var accessoryHeard: [String: Date] = [:]
+    /// When each trusted device was heard over the last half hour, at most once per check.
+    private var heardTimes: [String: [Date]] = [:]
     private var networkTracker = PresenceTracker()
     private var nagGuard = AwayNagGuard()
     /// Set while the user's own Pause Away Mode choice is being applied, so a running countdown closes quietly.
@@ -63,20 +72,22 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
     private var preferencesOpen = false
     private var currentAway = AwayState.notAway
 
-    public init(settings: AppSettings, logger: IdleLockLogger) {
+    init(settings: AppSettings, logger: IdleLockLogger) {
         self.settings = settings
         self.logger = logger
     }
 
     deinit {
-        stop()
+        MainActor.assumeIsolated {
+            stop()
+        }
     }
 
-    public var awayState: AwayState {
+    var awayState: AwayState {
         currentAway
     }
 
-    public func start() {
+    func start() {
         settle()
         if wakeObserver == nil {
             wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -84,9 +95,11 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                self?.settle()
-                self?.userReturned()
-                self?.evaluate()
+                MainActor.assumeIsolated {
+                    self?.settle()
+                    self?.userReturned()
+                    self?.evaluate()
+                }
             }
         }
         if unlockObserver == nil {
@@ -95,7 +108,9 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                self?.userReturned()
+                MainActor.assumeIsolated {
+                    self?.userReturned()
+                }
             }
         }
         if settings.awayModeEnabled {
@@ -105,7 +120,7 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
         evaluate()
     }
 
-    public func stop() {
+    func stop() {
         timer?.invalidate()
         timer = nil
         if let wakeObserver {
@@ -126,7 +141,7 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
 
     // MARK: - Settings
 
-    public func setEnabled(_ enabled: Bool) {
+    func setEnabled(_ enabled: Bool) {
         guard enabled != settings.awayModeEnabled else {
             return
         }
@@ -142,18 +157,18 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
         onStatusChange?()
     }
 
-    public func setAwayDelay(_ seconds: TimeInterval) {
+    func setAwayDelay(_ seconds: TimeInterval) {
         settings.setAwayLockDelaySeconds(seconds)
         logger.log("Away delay set to \(Int(settings.awayLockDelaySeconds))s")
         onStatusChange?()
     }
 
-    public func setAwayCountdown(_ seconds: TimeInterval) {
+    func setAwayCountdown(_ seconds: TimeInterval) {
         settings.setAwayCountdownSeconds(seconds)
         logger.log("Away countdown set to \(Int(settings.awayCountdownSeconds))s")
     }
 
-    public func setDeviceRule(_ rule: AwayDeviceRule) {
+    func setDeviceRule(_ rule: AwayDeviceRule) {
         guard rule != settings.awayDeviceRule else {
             return
         }
@@ -165,17 +180,17 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
         onStatusChange?()
     }
 
-    public func isTrusted(_ accessory: PairedAccessory) -> Bool {
+    func isTrusted(_ accessory: PairedAccessory) -> Bool {
         settings.trustedDevices.contains { $0.id == accessory.address }
     }
 
-    public func isTrusted(_ device: NearbyBLEDevice) -> Bool {
+    func isTrusted(_ device: NearbyBLEDevice) -> Bool {
         settings.trustedDevices.contains { $0.id == device.identifier.uuidString }
     }
 
     /// Adds the tag picked in the device picker and starts following its current Bluetooth identity. Without an
     /// edge, it starts at the suggested one for its current signal.
-    public func addTracker(_ nearby: NearbyTracker, threshold: Int? = nil) {
+    func addTracker(_ nearby: NearbyTracker, threshold: Int? = nil) {
         guard !nearby.isFollowed else {
             return
         }
@@ -195,7 +210,7 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
         refreshPicker()
     }
 
-    public func addAccessory(_ accessory: PairedAccessory) {
+    func addAccessory(_ accessory: PairedAccessory) {
         guard !isTrusted(accessory) else {
             return
         }
@@ -205,7 +220,7 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
         devicesChanged()
     }
 
-    public func addNearbyDevice(_ nearby: NearbyBLEDevice, threshold: Int? = nil) {
+    func addNearbyDevice(_ nearby: NearbyBLEDevice, threshold: Int? = nil) {
         guard !isTrusted(nearby) else {
             return
         }
@@ -222,7 +237,7 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
         devicesChanged()
     }
 
-    public func removeDevice(id: String) {
+    func removeDevice(id: String) {
         guard let device = settings.trustedDevices.first(where: { $0.id == id }) else {
             return
         }
@@ -231,17 +246,35 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
         devicesChanged()
     }
 
-    /// When a trusted tag last reported, for its countdown. Nil while away mode is off or the tag hasn't been heard.
-    public func lastReport(forDeviceID id: String) -> Date? {
-        bleTracker?.trackerStatus(forDeviceID: id)?.lastReport
+    /// When a trusted device's broadcast was last heard. Nil while it is connected, while away mode is off, or before it is heard.
+    func lastHeard(for device: TrustedDevice) -> Date? {
+        switch device.kind {
+        case .tracker:
+            return bleTracker?.trackerStatus(forDeviceID: device.id)?.lastReport
+        case .ble:
+            return bleTracker?.status(forDeviceID: device.id)?.lastHeard
+        case .accessory:
+            return accessoryReader?.accessory(address: device.id)?.isConnected == true ? nil : accessoryHeard[device.id]
+        }
     }
 
-    public func setRange(_ range: BLERange, forDeviceID id: String) {
-        setRangeThreshold(range.threshold, forDeviceID: id)
+    /// When a trusted device was heard over the last half hour, for the chart in its range editor.
+    func heardHistory(forDeviceID id: String) -> HeardHistory? {
+        guard let device = settings.trustedDevices.first(where: { $0.id == id }) else {
+            return nil
+        }
+        let staleAfter: TimeInterval
+        switch device.kind {
+        case .ble:
+            staleAfter = AwayDefaults.advertisementFreshnessSeconds
+        case .accessory, .tracker:
+            staleAfter = 0
+        }
+        return HeardHistory(times: heardTimes[id] ?? [], staleAfter: staleAfter)
     }
 
     /// Sets the signal strength, in dBm, below which a Bluetooth device or tag stops counting as nearby.
-    public func setRangeThreshold(_ threshold: Int, forDeviceID id: String) {
+    func setRangeThreshold(_ threshold: Int, forDeviceID id: String) {
         let threshold = BLERange.clamped(threshold)
         var devices = settings.trustedDevices
         guard let index = devices.firstIndex(where: { $0.id == id }), devices[index].rangeThreshold != threshold else {
@@ -256,13 +289,25 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
 
     /// A trusted device's smoothed signal strength right now, for setting its range from where it sits.
     /// Nil until the device has been heard with away mode on.
-    public func currentSignal(forDeviceID id: String) -> Int? {
+    func currentSignal(forDeviceID id: String) -> Int? {
         settings.trustedDevices.first { $0.id == id }.flatMap(radarSignal(for:))
+    }
+
+    /// Sets how long a trusted device may be missing before it counts as gone.
+    func setGoneAfter(_ seconds: TimeInterval, forDeviceID id: String) {
+        var devices = settings.trustedDevices
+        guard let index = devices.firstIndex(where: { $0.id == id }), devices[index].goneAfter != seconds else {
+            return
+        }
+        devices[index].goneAfterSeconds = seconds
+        settings.setTrustedDevices(devices)
+        logger.log("\(devices[index].name) counts as gone after \(ReportClock.clock(seconds))")
+        devicesChanged()
     }
 
     /// Picks the router to trust and suggests a name. On Wi-Fi this asks for Location once, because macOS
     /// shows the network name only to apps with Location access.
-    public func prepareNetworkTrust(completion: @escaping (NetworkTrustCandidate?) -> Void) {
+    func prepareNetworkTrust(completion: @escaping (NetworkTrustCandidate?) -> Void) {
         let gateways = networkReader?.gateways ?? GatewayFingerprintReader.currentGateways()
         guard let mac = gateways.lazy.compactMap(\.hardwareAddress).first else {
             completion(nil)
@@ -294,7 +339,7 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
         }
     }
 
-    public func trustNetwork(gatewayMAC: String, label: String) {
+    func trustNetwork(gatewayMAC: String, label: String) {
         guard let mac = MACAddress.normalize(gatewayMAC) else {
             return
         }
@@ -307,7 +352,7 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
         evaluate()
     }
 
-    public func removeNetwork(gatewayMAC: String) {
+    func removeNetwork(gatewayMAC: String) {
         guard let network = settings.trustedNetworks.first(where: { $0.gatewayMAC == gatewayMAC }) else {
             return
         }
@@ -317,7 +362,7 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
         evaluate()
     }
 
-    public func openBluetoothSettings() {
+    func openBluetoothSettings() {
         guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth") else {
             return
         }
@@ -326,7 +371,7 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
 
     // MARK: - Preferences sessions
 
-    public func beginDevicePicker() {
+    func beginDevicePicker() {
         guard !pickerOpen else {
             return
         }
@@ -335,7 +380,7 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
         refreshPicker()
     }
 
-    public func endDevicePicker() {
+    func endDevicePicker() {
         guard pickerOpen else {
             return
         }
@@ -350,21 +395,23 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
     // MARK: - Signal radar
 
     /// Starts a full Bluetooth scan for the signal radar and refreshes it once a second.
-    public func beginRadar() {
+    func beginRadar() {
         guard !radarOpen else {
             return
         }
         radarOpen = true
         updateScanSession()
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
-            self?.refreshRadar()
+            MainActor.assumeIsolated {
+                self?.refreshRadar()
+            }
         }
         RunLoop.main.add(timer, forMode: .common)
         radarTimer = timer
         refreshRadar()
     }
 
-    public func endRadar() {
+    func endRadar() {
         guard radarOpen else {
             return
         }
@@ -378,7 +425,7 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
         evaluate()
     }
 
-    public func refreshRadar() {
+    func refreshRadar() {
         guard radarOpen else {
             return
         }
@@ -416,7 +463,7 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
 
     /// Trusted devices placed by the signal away mode already reads, without the radar's full scan. Used for the
     /// small radar in Preferences.
-    public func trustedRadarBlips() -> [RadarBlip] {
+    func trustedRadarBlips() -> [RadarBlip] {
         SignalRadar.blips(trusted: trustedRadarReadings(), devices: [], tags: [])
     }
 
@@ -429,13 +476,13 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
                 status: rows[device.id]?.statusText ?? "Searching\u{2026}",
                 isPresent: rows[device.id]?.isPresent ?? false,
                 isAway: rows[device.id]?.isAway ?? false,
-                lastHeard: device.kind == .tracker ? bleTracker?.trackerStatus(forDeviceID: device.id)?.lastReport : nil
+                lastHeard: lastHeard(for: device)
             )
         }
     }
 
     /// Carries out a radar Add or Remove. Adds use the chosen edge, or the suggested one when none is given.
-    public func performRadarAction(_ action: RadarBlip.Action, threshold: Int? = nil) {
+    func performRadarAction(_ action: RadarBlip.Action, threshold: Int? = nil) {
         switch action {
         case .addTag(let tag):
             addTracker(tag, threshold: threshold)
@@ -452,7 +499,7 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
     private func radarSignal(for device: TrustedDevice) -> Int? {
         switch device.kind {
         case .accessory:
-            return accessoryReader?.accessory(address: device.id)?.rssi
+            return accessoryReader?.accessory(address: device.id)?.rssi ?? freshBroadcast(of: device)?.rssi
         case .ble:
             return bleTracker?.status(forDeviceID: device.id)?.sighting.rssi
         case .tracker:
@@ -475,13 +522,13 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
         }
     }
 
-    public func beginPreferencesSession() {
+    func beginPreferencesSession() {
         preferencesOpen = true
         reconfigure()
         evaluate()
     }
 
-    public func endPreferencesSession() {
+    func endPreferencesSession() {
         preferencesOpen = false
         endDevicePicker()
         reconfigure()
@@ -489,14 +536,14 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
 
     // MARK: - AwayScheduleSource
 
-    public func recordAwayCountdownCanceledByActivity() {
+    func recordAwayCountdownCanceledByActivity() {
         if nagGuard.recordCanceledCountdown(at: Date()) {
             logger.log("Away mode paused after 3 canceled countdowns in 10 minutes; the normal delay applies until a trusted device or network is back")
         }
         evaluate()
     }
 
-    public func recordUnlock() {
+    func recordUnlock() {
         guard currentAway.isAway, let reason = currentAway.reason else {
             return
         }
@@ -506,12 +553,19 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
         evaluate()
     }
 
-    public func pauseUntilSignalReturns() {
+    func recordLock() {
+        if nagGuard.macLocked() {
+            logger.log("Away mode resumed: this Mac locked after you paused it")
+            evaluate()
+        }
+    }
+
+    func pauseUntilLocked() {
         guard currentAway.isAway, let reason = currentAway.reason else {
             return
         }
         if nagGuard.suspend(.paused(reason: reason)) {
-            logger.log("Away mode paused by the user (\(reason)); the normal delay applies until a trusted device or network is back")
+            logger.log("Away mode paused by the user (\(reason)); the normal delay applies until this Mac locks")
         }
         pendingClearCause = .paused
         evaluate()
@@ -578,7 +632,9 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
             lastTick = Date()
             lastTickUptime = ProcessInfo.processInfo.systemUptime
             let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
-                self?.tick()
+                MainActor.assumeIsolated {
+                    self?.tick()
+                }
             }
             RunLoop.main.add(timer, forMode: .common)
             self.timer = timer
@@ -599,8 +655,8 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
         tracker.onChange = { [weak self] in
             self?.readersChanged()
         }
-        tracker.onRadioStateChange = { [weak self] old, new in
-            self?.radioStateChanged(from: old, to: new)
+        tracker.onRadioStateChange = { [weak self] new in
+            self?.radioStateChanged(to: new)
         }
         tracker.onIdentityChange = { [weak self] oldID, newID in
             self?.deviceIdentityChanged(from: oldID, to: newID)
@@ -621,7 +677,7 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
         return tracker
     }
 
-    private func radioStateChanged(from old: BluetoothRadioState, to new: BluetoothRadioState) {
+    private func radioStateChanged(to new: BluetoothRadioState) {
         switch new {
         case .poweredOn:
             settle()
@@ -771,6 +827,16 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
 
     // MARK: - Evaluation
 
+    /// A broadcast carrying a paired device's name, heard within the device's "counts as gone after" time, so that
+    /// time counts from the last broadcast. Records when it was heard.
+    private func freshBroadcast(of device: TrustedDevice) -> (rssi: Int, at: Date)? {
+        guard let broadcast = bleTracker?.lastBroadcast(named: device.name) else {
+            return nil
+        }
+        accessoryHeard[device.id] = max(accessoryHeard[device.id] ?? .distantPast, broadcast.at)
+        return Date().timeIntervalSince(broadcast.at) <= device.goneAfter ? broadcast : nil
+    }
+
     private func observe(_ device: TrustedDevice) -> Reading {
         if BluetoothAccess.isDenied {
             return Reading(observation: .unknown, text: "Bluetooth access denied", needsBluetoothAccess: true)
@@ -801,9 +867,25 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
             guard let accessory = reader.accessory(address: device.id) else {
                 return Reading(observation: .missing, text: "Not paired")
             }
-            return accessory.isConnected
-                ? Reading(observation: .present, text: "Connected")
-                : Reading(observation: .missing, text: "Not connected")
+            if accessory.isConnected {
+                return Reading(observation: .present, text: "Connected")
+            }
+            // Not connected, so judge it by a broadcast carrying its name, like a device trusted by signal.
+            let broadcast = freshBroadcast(of: device)
+            let inRange = BLEProximity.isInRange(
+                broadcast.map { .advertising(rssi: $0.rssi) } ?? .notSeen,
+                threshold: device.rangeThreshold,
+                wasInRange: bleInRange[device.id] ?? false
+            )
+            bleInRange[device.id] = inRange
+            guard let broadcast else {
+                // Unheard for its whole "counts as gone after" time already, so no further wait.
+                return Reading(observation: .missing, text: "Not connected", grace: 0)
+            }
+            let strength = SignalFormatter.dBm(broadcast.rssi)
+            return inRange
+                ? Reading(observation: .present, text: "Nearby \(strength), not connected")
+                : Reading(observation: .missing, text: "Out of range (\(strength)), not connected")
         case .ble:
             guard let status = tracker.status(forDeviceID: device.id) else {
                 return Reading(observation: .unknown, text: "Searching\u{2026}")
@@ -848,30 +930,40 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
 
         for device in devices {
             let reading = observe(device)
+            let grace = reading.grace ?? device.goneAfter
+            if let heard = lastHeard(for: device), heard > (heardTimes[device.id]?.last ?? .distantPast) {
+                heardTimes[device.id, default: []].append(heard)
+            }
+            heardTimes[device.id]?.removeAll { now.timeIntervalSince($0) > AwayDefaults.heardHistorySeconds }
+            var presence: AwayDeviceState?
             if enabled {
                 var tracker = deviceTrackers[device.id] ?? PresenceTracker()
                 let previous = tracker.state
-                let state = tracker.update(reading.observation, now: now, settleUntil: settleUntil, grace: reading.grace)
+                let state = tracker.update(reading.observation, now: now, settleUntil: settleUntil, grace: grace)
                 deviceTrackers[device.id] = tracker
                 if state.isPresent, previous.isAway {
                     cameBack = cameBack ?? .device
                     returned = returned ?? AwayReturn(title: "\(device.label.title) is back", symbol: device.symbol)
                 }
                 signals.append(DeviceSignal(device: device, state: state))
-                deviceFacts.append(AwayDeviceFact(name: device.label.title, state: explained(state, grace: reading.grace, now: now)))
+                let fact = explained(state, grace: grace, now: now)
+                presence = fact
+                deviceFacts.append(AwayDeviceFact(name: device.label.title, state: fact))
             }
             rows.append(TrustedDeviceRow(
                 device: device,
                 statusText: reading.text,
                 isPresent: reading.observation == .present,
                 needsBluetoothAccess: reading.needsBluetoothAccess,
-                isAway: enabled && (deviceTrackers[device.id]?.state.isAway ?? false)
+                isAway: enabled && (deviceTrackers[device.id]?.state.isAway ?? false),
+                presence: presence
             ))
         }
 
         let deviceIDs = Set(devices.map(\.id))
         deviceTrackers = enabled ? deviceTrackers.filter { deviceIDs.contains($0.key) } : [:]
         bleInRange = bleInRange.filter { deviceIDs.contains($0.key) }
+        heardTimes = heardTimes.filter { deviceIDs.contains($0.key) }
 
         let gateways = networkReader?.gateways ?? []
         var networkState: AwaySignalState?
@@ -892,10 +984,11 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
         }
 
         if cameBack != nil {
-            if nagGuard.isSuspended {
+            let wasSuspended = nagGuard.isSuspended
+            nagGuard.signalBecamePresent()
+            if wasSuspended, !nagGuard.isSuspended {
                 logger.log("Away mode resumed: a trusted device or network is back")
             }
-            nagGuard.signalBecamePresent()
         }
 
         let deviceRule = settings.awayDeviceRule
@@ -976,7 +1069,10 @@ public final class AwayMonitor: ObservableObject, AwayScheduleSource {
             } else {
                 clearedBy = nil
             }
-            onAwayChange?(AwayChange(previous: previous, current: newAway, clearedBy: clearedBy))
+            onAwayChange?(AwayChange(previous: previous, current: newAway, clearedBy: clearedBy, cameBack: cameBack))
+        } else if cameBack != nil {
+            // Away mode stays on for another reason, but a device or network coming back still ends an away countdown.
+            onAwayChange?(AwayChange(previous: newAway, current: newAway, clearedBy: nil, cameBack: cameBack))
         }
 
         let noticeEvent = AwayNotice.event(

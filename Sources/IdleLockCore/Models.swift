@@ -1,12 +1,12 @@
 import Foundation
 
-public enum IdleLockDefaults {
-    public static let delayPresetSeconds: [TimeInterval] = [60, 180, 300, 600, 900, 1_800]
-    public static let countdownPresetSeconds: [TimeInterval] = [10, 30, 60]
-    public static let defaultDelaySeconds: TimeInterval = 300
-    public static let defaultCountdownSeconds: TimeInterval = 30
-    public static let minimumDelaySeconds: TimeInterval = 5
-    public static let maximumDelaySeconds: TimeInterval = 86_400
+enum IdleLockDefaults {
+    static let delayPresetSeconds: [TimeInterval] = [60, 180, 300, 600, 900, 1_800]
+    static let countdownPresetSeconds: [TimeInterval] = [10, 30, 60]
+    static let defaultDelaySeconds: TimeInterval = 300
+    static let defaultCountdownSeconds: TimeInterval = 30
+    static let minimumDelaySeconds: TimeInterval = 5
+    static let maximumDelaySeconds: TimeInterval = 86_400
 }
 
 public enum IdleLockRunState: Equatable {
@@ -66,7 +66,7 @@ public struct LockAvailability: Equatable {
     }
 }
 
-public enum IdleLockError: LocalizedError {
+enum IdleLockError: LocalizedError {
     case hidServiceUnavailable
     case hidIdlePropertyUnavailable
     case unsupportedHIDIdleValue
@@ -74,7 +74,7 @@ public enum IdleLockError: LocalizedError {
     case lockCommandFailed(String)
     case launchAgentInstallFailed(String)
 
-    public var errorDescription: String? {
+    var errorDescription: String? {
         switch self {
         case .hidServiceUnavailable:
             return "IOHIDSystem is not available."
@@ -92,15 +92,15 @@ public enum IdleLockError: LocalizedError {
     }
 }
 
-public enum SettingsValidator {
-    public static func sanitizeDelay(_ seconds: TimeInterval) -> TimeInterval {
+enum SettingsValidator {
+    static func sanitizeDelay(_ seconds: TimeInterval) -> TimeInterval {
         guard seconds.isFinite else {
             return IdleLockDefaults.defaultDelaySeconds
         }
         return min(max(seconds.rounded(), IdleLockDefaults.minimumDelaySeconds), IdleLockDefaults.maximumDelaySeconds)
     }
 
-    public static func sanitizeCountdown(_ seconds: TimeInterval, delaySeconds: TimeInterval) -> TimeInterval {
+    static func sanitizeCountdown(_ seconds: TimeInterval, delaySeconds: TimeInterval) -> TimeInterval {
         guard seconds.isFinite else {
             return IdleLockDefaults.defaultCountdownSeconds
         }
@@ -108,14 +108,14 @@ public enum SettingsValidator {
         return min(max(seconds.rounded(), 1), maximum)
     }
 
-    public static func sanitizeAwayDelay(_ seconds: TimeInterval) -> TimeInterval {
+    static func sanitizeAwayDelay(_ seconds: TimeInterval) -> TimeInterval {
         guard seconds.isFinite else {
             return AwayDefaults.defaultDelaySeconds
         }
         return min(max(seconds.rounded(), AwayDefaults.minimumDelaySeconds), IdleLockDefaults.maximumDelaySeconds)
     }
 
-    public static func sanitizeAwayCountdown(_ seconds: TimeInterval) -> TimeInterval {
+    static func sanitizeAwayCountdown(_ seconds: TimeInterval) -> TimeInterval {
         guard seconds.isFinite else {
             return AwayDefaults.defaultCountdownSeconds
         }

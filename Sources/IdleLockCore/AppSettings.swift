@@ -17,6 +17,8 @@ public final class AppSettings: ObservableObject {
         static let awayDeviceRule = "awayDeviceRule"
         static let trustedDevices = "trustedDevices"
         static let trustedNetworks = "trustedNetworks"
+        static let quickUnlockDay = "quickUnlockDay"
+        static let quickUnlockReasons = "quickUnlockReasons"
     }
 
     private let defaults: UserDefaults
@@ -39,6 +41,9 @@ public final class AppSettings: ObservableObject {
     @Published public private(set) var awayDeviceRule: AwayDeviceRule
     @Published public private(set) var trustedDevices: [TrustedDevice]
     @Published public private(set) var trustedNetworks: [TrustedNetwork]
+    /// Automatic locks you undid within seconds, by reason, on `quickUnlockDay`.
+    private var quickUnlockReasons: [String: Int] = [:]
+    private var quickUnlockDay: Date?
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -94,6 +99,8 @@ public final class AppSettings: ObservableObject {
         self.trustedNetworks = Self.sanitizedNetworks(storedNetworks.values)
         self.preservesStoredDevices = !storedDevices.isComplete
         self.preservesStoredNetworks = !storedNetworks.isComplete
+        self.quickUnlockDay = (defaults.object(forKey: Key.quickUnlockDay) as? TimeInterval).map(Date.init(timeIntervalSince1970:))
+        self.quickUnlockReasons = defaults.dictionary(forKey: Key.quickUnlockReasons) as? [String: Int] ?? [:]
         persistAll()
     }
 
@@ -219,6 +226,22 @@ public final class AppSettings: ObservableObject {
         }
     }
 
+    /// Automatic locks undone within seconds today, by reason: a sign you were still at the Mac.
+    public func quickUnlocksToday(now: Date = Date()) -> [String: Int] {
+        guard let quickUnlockDay, Calendar.current.isDate(quickUnlockDay, inSameDayAs: now) else {
+            return [:]
+        }
+        return quickUnlockReasons
+    }
+
+    public func recordQuickUnlock(reason: String, now: Date = Date()) {
+        var reasons = quickUnlocksToday(now: now)
+        reasons[reason, default: 0] += 1
+        quickUnlockReasons = reasons
+        quickUnlockDay = now
+        persistAll()
+    }
+
     private func persistAll() {
         defaults.set(lockDelaySeconds, forKey: Key.lockDelaySeconds)
         defaults.set(countdownSeconds, forKey: Key.countdownSeconds)
@@ -231,6 +254,8 @@ public final class AppSettings: ObservableObject {
         defaults.set(awayLockDelaySeconds, forKey: Key.awayLockDelaySeconds)
         defaults.set(awayCountdownSeconds, forKey: Key.awayCountdownSeconds)
         defaults.set(awayDeviceRule.rawValue, forKey: Key.awayDeviceRule)
+        defaults.set(quickUnlockDay?.timeIntervalSince1970, forKey: Key.quickUnlockDay)
+        defaults.set(quickUnlockReasons, forKey: Key.quickUnlockReasons)
         if !preservesStoredDevices, let data = try? JSONEncoder().encode(trustedDevices) {
             defaults.set(data, forKey: Key.trustedDevices)
         }

@@ -9,6 +9,10 @@ public enum AwayDefaults {
     public static let minimumDelaySeconds: TimeInterval = 10
     /// How long a signal must stay missing before it counts as away.
     public static let graceSeconds: TimeInterval = 20
+    /// "Counts as gone after" range for devices that aren't tags, set in 1-second steps.
+    public static let deviceGoneAfterRange: ClosedRange<TimeInterval> = 5 ... 60
+    /// How far back the range editor's chart of silences between sightings goes.
+    public static let heardHistorySeconds: TimeInterval = 1_800
     /// Quiet period after launch, wake from sleep, or Bluetooth power-on.
     public static let settleSeconds: TimeInterval = 20
     /// Extra signal strength needed to count as back in range after being out of range.
@@ -69,6 +73,8 @@ public enum AwayDefaults {
     public static let smartTagReturnCollectSeconds: TimeInterval = 60
     /// Tracker identities not heard for this long are forgotten.
     public static let trackerSightingRetentionSeconds: TimeInterval = 1_200
+    /// Choices for how long a trusted tag may go without a report; 1:30 and 4:20 are the AirTag and SmartTag defaults.
+    public static let trackerGoneAfterChoices: [TimeInterval] = [90, 180, 260, 360, 480, 600]
 }
 
 public enum BLERange: Int, CaseIterable, Identifiable {
@@ -138,7 +144,7 @@ public enum BLERange: Int, CaseIterable, Identifiable {
 
 public struct TrustedDevice: Codable, Equatable, Identifiable {
     public enum Kind: String, Codable {
-        /// A paired Bluetooth accessory tracked by its connection state.
+        /// A paired Bluetooth accessory: nearby while connected, or while a broadcast carrying its name is in range.
         case accessory
         /// A nearby Bluetooth Low Energy device tracked by signal strength.
         case ble
@@ -157,6 +163,8 @@ public struct TrustedDevice: Codable, Equatable, Identifiable {
     public var model: String?
     /// Which kind of tag an item tracker is.
     public var trackerType: TrackerType?
+    /// How long the device may be missing before it counts as gone, when the user picked one.
+    public var goneAfterSeconds: TimeInterval?
 
     public init(
         kind: Kind,
@@ -175,6 +183,17 @@ public struct TrustedDevice: Codable, Equatable, Identifiable {
     }
 
     public static let trackerIDPrefix = "tracker-"
+
+    /// Item trackers only: how long without a report before the tag counts as gone.
+    public var reportWindow: TimeInterval? {
+        trackerType.map { goneAfterSeconds ?? $0.reportWindow }
+    }
+
+    /// How long the device may be missing before it counts as gone: a tag's report window, or for any other
+    /// device the wait after it drops out of range.
+    public var goneAfter: TimeInterval {
+        reportWindow ?? goneAfterSeconds ?? AwayDefaults.graceSeconds
+    }
 
     public static func newTrackerID() -> String {
         trackerIDPrefix + UUID().uuidString
@@ -412,5 +431,36 @@ public enum DeviceSymbol {
 public enum SignalFormatter {
     public static func dBm(_ value: Int) -> String {
         value < 0 ? "\u{2212}\(-value) dBm" : "\(value) dBm"
+    }
+}
+
+/// When a trusted device was heard over the last half hour, for the chart in its range editor.
+public struct HeardHistory: Equatable {
+    /// When the device was heard, oldest first.
+    public var times: [Date]
+    /// How long a sighting still counts before the "counts as gone after" wait starts: 35 seconds for a nearby
+    /// device's advertisement, and none for a paired device's name broadcast or a tag's report.
+    public var staleAfter: TimeInterval
+
+    public init(times: [Date], staleAfter: TimeInterval) {
+        self.times = times
+        self.staleAfter = staleAfter
+    }
+
+    /// Each silence between sightings, ending when the device was heard again, then the silence going on now.
+    public func gaps(now: Date) -> [HeardGap] {
+        let ends = times.dropFirst() + [now]
+        return zip(times, ends).map { start, end in
+            HeardGap(end: end, seconds: end.timeIntervalSince(start))
+        }
+    }
+}
+
+public struct HeardGap: Equatable, Identifiable {
+    public var end: Date
+    public var seconds: TimeInterval
+
+    public var id: Date {
+        end
     }
 }

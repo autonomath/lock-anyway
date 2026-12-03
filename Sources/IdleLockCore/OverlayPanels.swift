@@ -74,6 +74,36 @@ enum OverlayStyle {
     static let cardBackground = Color(red: 0.96, green: 0.96, blue: 0.93)
 }
 
+extension View {
+    /// The corner card look the battery alert and the away notice share: a tint strip on the left and a close button.
+    func cornerCard(tint: Color, onClose: @escaping () -> Void) -> some View {
+        background(OverlayStyle.cardBackground)
+            .overlay(alignment: .leading) {
+                tint.frame(width: 5)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(Color.black.opacity(0.20), lineWidth: 1)
+            )
+            .overlay(alignment: .topTrailing) {
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(Color.black.opacity(0.62))
+                        .frame(width: 22, height: 22)
+                        .background(Color.black.opacity(0.07))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .help("Close")
+                .accessibilityLabel("Close")
+                .padding(8)
+            }
+            .shadow(color: .black.opacity(0.30), radius: 12, x: 0, y: 6)
+    }
+}
+
 /// Marks an alert shown from a Preview button.
 struct PreviewBadge: View {
     var body: some View {

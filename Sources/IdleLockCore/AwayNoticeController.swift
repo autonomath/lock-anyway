@@ -41,7 +41,7 @@ struct AwaySymbolBadge: View {
 
 /// A card in the top-right corner of every screen that says when a trusted device or network goes missing,
 /// when away mode pauses, and when the device is back.
-public final class AwayNoticeController {
+final class AwayNoticeController {
     fileprivate final class NoticeModel: ObservableObject {
         @Published var notice: AwayNotice
 
@@ -67,15 +67,15 @@ public final class AwayNoticeController {
     private let model = NoticeModel(notice: AwayNotice(kind: .away, title: "", detail: "", symbol: AwayNotice.defaultSymbol))
 
     /// Pause Away Mode on a real notice. A preview only closes.
-    public var onPause: (() -> Void)?
+    var onPause: (() -> Void)?
 
-    public init() {}
+    init() {}
 
-    public var isVisible: Bool {
+    var isVisible: Bool {
         !panels.isEmpty
     }
 
-    public func handle(_ event: AwayNoticeEvent) {
+    func handle(_ event: AwayNoticeEvent) {
         switch event {
         case .show(let notice):
             show(notice)
@@ -94,7 +94,7 @@ public final class AwayNoticeController {
         }
     }
 
-    public func show(_ notice: AwayNotice) {
+    func show(_ notice: AwayNotice) {
         if panels.isEmpty {
             model.notice = notice
             buildPanels()
@@ -105,7 +105,7 @@ public final class AwayNoticeController {
         scheduleAutoHide(for: notice)
     }
 
-    public func hide() {
+    func hide() {
         pendingHide?.cancel()
         pendingHide = nil
         panels.forEach { $0.window.orderOut(nil) }
@@ -253,30 +253,7 @@ private struct AwayNoticeCardView: View {
         .padding(.leading, 16)
         .padding(.trailing, 10)
         .frame(width: width, alignment: .leading)
-        .background(OverlayStyle.cardBackground)
-        .overlay(alignment: .leading) {
-            tint.frame(width: 5)
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(Color.black.opacity(0.20), lineWidth: 1)
-        )
-        .overlay(alignment: .topTrailing) {
-            Button(action: onDismiss) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(Color.black.opacity(0.62))
-                    .frame(width: 22, height: 22)
-                    .background(Color.black.opacity(0.07))
-                    .clipShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .help("Close")
-            .accessibilityLabel("Close")
-            .padding(8)
-        }
-        .shadow(color: .black.opacity(0.30), radius: 12, x: 0, y: 6)
+        .cornerCard(tint: tint, onClose: onDismiss)
         .padding(padding)
         .fixedSize(horizontal: false, vertical: true)
     }

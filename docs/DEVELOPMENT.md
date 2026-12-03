@@ -41,6 +41,31 @@ The Bluetooth smoke checks read paired devices and scan nearby devices for a few
 IDLELOCK_SELFTEST_BLUETOOTH=1 swift run IdleLockSelfTest
 ```
 
+## Threading
+
+`AwayMonitor`, its Bluetooth and network readers, and the window and menu controllers are `@MainActor`, so the compiler rejects code that changes them from another thread. SwiftUI observes `AwayMonitor`, and changing it off the main thread froze version 1.6.0 for good.
+
+System callbacks that arrive on other queues must hop to the main thread before touching that state. IOBluetooth delivers connect and disconnect notifications on its own queue, so `PairedAccessoryReader` handles them in `nonisolated` methods that dispatch to the main queue. Timer, run loop, and notification closures that already run on the main thread use `MainActor.assumeIsolated`, which stops the app at once if that is ever not true.
+
+## Automation Notifications
+
+Scripts can drive the app with distributed notifications. `com.user.IdleLock.showMenu` always works, for people whose menu bar manager hides the icon. The others are off by default because any app on the Mac can post them:
+
+- `com.user.IdleLock.showPreferences`, with `general`, `away`, or `battery` as the object
+- `com.user.IdleLock.showRadar`
+- `com.user.IdleLock.testCountdown`
+- `com.user.IdleLock.previewAwayAlert`
+- `com.user.IdleLock.previewBatteryAlert`, with a battery percentage as the object
+
+Turn them on for development, then restart the app:
+
+```sh
+defaults write com.user.IdleLock automationHooksEnabled -bool YES
+scripts/reload-app.sh
+```
+
+The log then reads `Development automation notifications are on`. Turn them off with `defaults delete com.user.IdleLock automationHooksEnabled` and restart.
+
 ## Reload After App Changes
 
 ```sh
@@ -76,13 +101,13 @@ scripts/package-app.sh
 Output:
 
 ```text
-dist/LockAnyway-1.4.0.pkg
+dist/LockAnyway-1.6.1.pkg
 ```
 
 Check package signing:
 
 ```sh
-pkgutil --check-signature dist/LockAnyway-1.4.0.pkg
+pkgutil --check-signature dist/LockAnyway-1.6.1.pkg
 ```
 
 ## DMG
@@ -140,13 +165,13 @@ The release DMG script follows the same flow as TilePilot:
 13. Use the three Preview buttons in Preferences → Battery to check each low-battery alert, and verify each one closes from its Dismiss control.
 14. With away mode off, verify the log has no `Bluetooth monitoring started` line and macOS shows no Bluetooth or Location prompt.
 15. Click Set Up… on the General tab; it opens the Away tab. Turn on Lock sooner when away, open Add Device…, and verify macOS asks for Bluetooth once. Paired accessories, Nearby devices, and Item trackers each fill the sheet, about a dozen rows, switched at the top with live counts; iPhones, Apple Watches, and Macs appear under Nearby devices with their model. Typing in the filter narrows every list and its count.
-16. Trust AirPods and put them in the case. Within about 20 seconds a card in the top-right corner reads `AirPods Pro disconnected` and the menu shows `(away: AirPods Pro disconnected)`. After 20 seconds of idle the away countdown leads with the same reason and the AirPods icon, and the Mac locks at 30 seconds.
+16. Trust AirPods and put them in the case. Within about 20 seconds a card in the top-right corner reads `AirPods Pro disconnected`, the top of the menu reads `You're away` with the 30-second delay, and the AirPods row turns orange and reads `Gone · Not connected`. After 20 seconds of idle the away countdown leads with the same reason and the AirPods icon, and the Mac locks at 30 seconds.
 17. Take the AirPods out during an away countdown. The countdown closes, the card reads `AirPods Pro is back` for a few seconds, and the log says `Trusted device reconnected; countdown canceled`.
 18. Trust an iPhone from Nearby devices and carry it to another room. Its row reads Out of range and away mode turns on.
 19. Trust the current network, then join a phone hotspot. After 20 seconds the status reads `Not on a trusted Wi-Fi network`.
-20. Cancel three away countdowns with the mouse within 10 minutes. The menu reports that away mode paused, and it resumes when a trusted device or network comes back.
+20. Cancel three away countdowns with the mouse within 10 minutes. The top of the menu reads `Away mode paused`, the Away Mode section says it resumes when a trusted device or network is back, and it does.
 21. Turn Bluetooth off. Trusted devices read Bluetooth off and the normal delay applies.
-22. Open Away mode in the menu bar menu. It lists each trusted device and network with its current status, Away delay changes the away delay, and Away settings... opens the Away tab. Signal Radar... sits in the main menu right below Away mode, with a radar icon and ⌘R, while away mode is on.
+22. Open the menu bar menu. The top reads `You're here` and the normal delay. The Away Mode section lists each trusted device and network with a colored circle and its status, and a trusted tag's `heard 12 s ago` counts up while the menu stays open. Flip the Away Mode switch off: the menu stays open, the top reads `On`, and the rows read `Not watched while away mode is off`. Flip it back on. Away delay changes the away delay, Away Settings… opens the Away tab, and Signal Radar… has a radar icon and ⌘R. When a menu bar manager hides the icon, post the distributed notification `com.user.IdleLock.showMenu`, with a number of seconds as the object to close it again, and the menu opens at the top right of the screen.
 23. Add an AirTag and a SmartTag from Item trackers in Add Device. Add… opens the edge controls, starting at Normal or 5 dB below the tag's signal, and a tag weaker than −55 dBm shows a note that tags look alike. After adding, the row offers Remove, and the log shows the chosen edge.
 24. Leave both tags about 3 feet from the Mac for an hour. No away countdown appears, and the log shows `Following AirTag under a new Bluetooth identity` about every 15 minutes.
 25. Walk away with the tags. Away mode starts about 90 seconds after the AirTag's last report and about 260 seconds after the SmartTag's.
@@ -160,7 +185,13 @@ The release DMG script follows the same flow as TilePilot:
 33. Click Pause Away Mode on the card or the away countdown. The card closes, the countdown closes, and the Away tab reads Paused.
 34. Click Preview next to Alert and countdown on the Away tab. The card appears with a PREVIEW badge, then the away countdown, and the Mac does not lock.
 35. Open the signal radar and click a trusted tag. Its dashed ring appears with an `AirTag edge` label. Drag the label or the ring outward and release: the label shows the edge and distance while dragging, snaps to Desk, Near, Normal, or Far within 2 dB, and the log says `Range for AirTag set to …`. Click the `Nearby at` button in the tag's row: the device stays selected, the same editor as the Away tab opens, and each change moves the ring.
-36. Trust two tags and carry one away. The Trusted devices heading reads `Away when all 2 are gone`, the line under the rows names the tag that is gone and the one keeping away mode off, and the radar and the Away mode submenu read `Not away: <tag> is nearby`. Carry the second tag away: the line counts down to gone, then away mode starts. Choose Any one is gone under Start away mode when: the heading reads `Away when any one is gone`, and carrying one tag away starts away mode by itself.
+36. Trust two tags and carry one away. The Trusted devices heading reads `Away when all 2 are gone`, the line under the rows names the tag that is gone and the one keeping away mode off, the radar reads `Not away: <tag> is nearby`, and the menu still reads `You're here` with one orange row and one green. Carry the second tag away: the line counts down to gone, then away mode starts. Choose Any one is gone under Start away mode when: the heading reads `Away when any one is gone`, the menu's Away Mode line ends `once any one is gone`, and carrying one tag away starts away mode by itself.
+37. Let a countdown appear, move the mouse onto `1 hour`, and click it. The buttons stay in place as the card changes to `Lock postponed`, the card stays open while the pointer is on it and closes about a second after it leaves, and the log says `Snoozed for 3600s`.
+38. Let the Mac lock on its own and unlock it within 5 seconds. The menu reads `Locked while you were here today: 1 (no activity 1)` and the log says `Unlocked within 5s of an automatic lock`. Lock Now followed by a quick unlock leaves the count alone.
+39. Leave a trusted SmartTag on the desk for an hour. The log never alternates `Following SmartTag under a new Bluetooth identity` and `Following the SmartTag next to you` every second.
+40. Trust a paired phone that stays unconnected, such as a Galaxy named T24. After a few minutes, open its range button: Time between broadcasts shows a dot for each silence and a red dashed line at the Counts as gone after time. Drag that slider between 5 and 60 seconds: the line moves and the dots recolor while dragging, the arrows change it 1 second at a time, and the log shows the time when the drag ends. Set 10 sec and turn the phone's Bluetooth off: away mode starts about 10 seconds after its last broadcast.
+41. Trust paired headphones and keep them connected. Turn Bluetooth off, sleep the Mac for a minute, wake it, and turn Bluetooth back on so the headphones reconnect. The menu still opens, the log continues after `Bluetooth is on`, and the idle countdown still appears on schedule. Version 1.6.0 could freeze at this step.
+42. Open the signal radar, then minimize it or switch to another Space. Within a few seconds Lock Anyway's CPU drops to its idle level. Bring the radar back: it starts scanning again and fills within a few seconds.
 
 ## Do Not Create Duplicate App Copies
 

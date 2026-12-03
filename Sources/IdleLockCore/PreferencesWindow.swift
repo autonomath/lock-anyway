@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-public enum PreferencesSection: String, CaseIterable {
+enum PreferencesSection: String, CaseIterable {
     case general
     case away
     case battery
@@ -34,7 +34,8 @@ enum PreferencesLayout {
 }
 
 /// Preferences window with General, Away, and Battery tabs in a toolbar. Each tab sizes the window to fit its content.
-public final class PreferencesWindowController: NSObject, NSWindowDelegate {
+@MainActor
+final class PreferencesWindowController: NSObject, NSWindowDelegate {
     private let settings: AppSettings
     private let monitor: IdleMonitor
     private let batteryMonitor: BatteryAlertMonitor
@@ -47,7 +48,7 @@ public final class PreferencesWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
     private var tabs: PreferencesTabViewController?
 
-    public init(
+    init(
         settings: AppSettings,
         monitor: IdleMonitor,
         batteryMonitor: BatteryAlertMonitor,
@@ -70,7 +71,7 @@ public final class PreferencesWindowController: NSObject, NSWindowDelegate {
         super.init()
     }
 
-    public func show(section: PreferencesSection? = nil) {
+    func show(section: PreferencesSection? = nil) {
         let isNew = window == nil
         let window = self.window ?? makeWindow()
         if let section {
@@ -86,7 +87,7 @@ public final class PreferencesWindowController: NSObject, NSWindowDelegate {
         tabs?.clearInitialFocus()
     }
 
-    public func windowWillClose(_ notification: Notification) {
+    func windowWillClose(_ notification: Notification) {
         awayMonitor.endPreferencesSession()
     }
 

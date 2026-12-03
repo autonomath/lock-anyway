@@ -91,7 +91,7 @@ If `/Applications/Lock Anyway.app` is root-owned or unwritable, build a package 
 
 ```sh
 scripts/package-app.sh
-open dist/LockAnyway-1.4.0.pkg
+open dist/LockAnyway-1.6.1.pkg
 ```
 
 Do not add an AppleScript `with administrator privileges` fallback to the reload script without an explicit reason.
@@ -106,7 +106,7 @@ Away mode reads its trusted devices as one group and its trusted networks as ano
 - A device that has not been heard yet, or with Bluetooth off, counts as still checking, which never starts away mode.
 - A device counts as gone 20 seconds after it drops out of range. An AirTag counts as gone about 90 seconds after its last report, and a SmartTag about 260 seconds after.
 
-The Away tab shows the rule beside each section heading and a line saying where each group stands, such as "SmartTag is gone, but AirTag is nearby, so the devices don't count as away." The signal radar and the menu bar's Away mode submenu say why away mode is on or off right now.
+The Away tab shows the rule beside each section heading and a line saying where each group stands, such as "SmartTag is gone, but AirTag is nearby, so the devices don't count as away." The signal radar says why away mode is on or off right now. The menu bar menu says whether you count as here or away, and its Away Mode section shows each trusted device as nearby (green), counting down (yellow), gone (orange), or still checking (gray).
 
 
 ## Away Mode Locks Too Soon
@@ -146,7 +146,7 @@ Click the range of the phone or tag you carry in Preferences → Away. Hold it a
 
 ## Away Mode Is Slow With A SmartTag
 
-SmartTags can go more than 4 minutes without a broadcast, even next to the Mac, so Lock Anyway waits 260 seconds after a SmartTag's last report before treating it as gone. An AirTag reports more often and counts as gone after 90 seconds. The signal radar shows how long ago each trusted tag last reported; the time turns red once the tag counts as gone.
+SmartTags can go more than 4 minutes without a broadcast, even next to the Mac, so Lock Anyway waits 260 seconds after a SmartTag's last report before treating it as gone. An AirTag reports more often and counts as gone after 90 seconds. The signal radar shows how long ago each trusted tag last reported; the time turns red once the tag counts as gone. If your tag goes longer than that on your desk, click its range button and raise Counts as gone after, up to 10 minutes. A longer time means fewer false countdowns, but away mode can then start only that long after you leave, so a tag that needs 6 minutes adds little over a 7-minute normal delay. A SmartTag paired with a phone sitting nearby tends to report least often. For quick away detection, trust something that broadcasts every few seconds, such as headphones you carry or a Bluetooth beacon, and watch it on the signal radar first.
 
 ## Lock Anyway Follows Someone Else's Tag
 
@@ -159,6 +159,8 @@ Main app log:
 ```text
 ~/Library/Logs/LockAnyway.log
 ```
+
+At 5 MB it moves to `LockAnyway.log.1`, replacing the older copy, and a new log starts.
 
 LaunchAgent stdout/stderr:
 

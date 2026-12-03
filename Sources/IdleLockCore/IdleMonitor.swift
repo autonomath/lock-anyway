@@ -7,7 +7,7 @@ public final class IdleMonitor {
         case countdown(startIdle: TimeInterval, deadline: Date, awayReason: String?)
         case test(deadline: Date)
         case verifyingLock(referenceIdle: TimeInterval?, deadline: Date)
-        case locked(referenceIdle: TimeInterval?)
+        case locked
         case lockFailed(referenceIdle: TimeInterval?)
     }
 
@@ -23,6 +23,14 @@ public final class IdleMonitor {
     private var pendingPostponedHide: DispatchWorkItem?
     private var sessionObserverTokens: [NSObjectProtocol] = []
     private var awayStartIdle: TimeInterval?
+    /// HID idle time when a trusted device or network came back during an away countdown. The lock delay
+    /// counts from then until the keyboard or mouse is next used.
+    private var returnIdle: TimeInterval?
+    /// When and why the last automatic lock was asked for. Lock Now clears it, since you chose that one.
+    private var automaticLock: (at: Date, reason: String)?
+
+    /// An automatic lock undone this quickly means you were most likely still at the Mac.
+    static let quickUnlockSeconds: TimeInterval = 5
 
     /// Away mode shortens the idle delay while trusted devices or networks are gone.
     public weak var awaySource: AwayScheduleSource?
@@ -58,10 +66,10 @@ public final class IdleMonitor {
             self?.disableUntilResumed()
         }
         self.overlay.onDismiss = { [weak self] in
-            self?.dismissPopup()
+            self?.dismissPopup(log: "Popup dismissed")
         }
         self.overlay.onEdgeDismiss = { [weak self] in
-            self?.dismissPopupFromScreenEdge()
+            self?.dismissPopup(log: "Popup hidden by cursor at screen edge")
         }
         self.overlay.onPauseAway = { [weak self] in
             self?.pauseAwayFromCountdown()
@@ -96,7 +104,13 @@ public final class IdleMonitor {
     }
 
     public func lockNow() {
+        automaticLock = nil
         beginLock(referenceIdle: nil)
+    }
+
+    private func beginAutomaticLock(referenceIdle: TimeInterval?, awayReason: String?) {
+        automaticLock = (Date(), awayReason ?? "no activity")
+        beginLock(referenceIdle: referenceIdle)
     }
 
     private func beginLock(referenceIdle: TimeInterval?) {
@@ -154,12 +168,12 @@ public final class IdleMonitor {
             logger.log("Test countdown closed from Pause Away Mode")
             mode = .normal
             overlay.hide()
-            state = settings.isPaused ? .paused(settings.pauseDescription ?? "Paused") : .active
+            state = restingState
             schedule(after: 1)
             return
         }
         // Clearing away mode cancels the away countdown through awayStatusDidChange.
-        awaySource?.pauseUntilSignalReturns()
+        awaySource?.pauseUntilLocked()
         if isAwayCountdown {
             // Away mode was already off; close the popup anyway.
             cancelCountdown(showPostponed: false)
@@ -171,7 +185,7 @@ public final class IdleMonitor {
     public func pause(for seconds: TimeInterval) {
         settings.pause(for: seconds)
         cancelCountdown(showPostponed: false)
-        state = .paused(settings.pauseDescription ?? "Paused")
+        state = restingState
         logger.log("Paused for \(Int(seconds))s")
         schedule(after: 5)
     }
@@ -197,34 +211,13 @@ public final class IdleMonitor {
         schedule(after: 5)
     }
 
-    public func dismissPopup() {
+    private func dismissPopup(log message: String) {
         let wasAwayCountdown = isAwayCountdown
         pendingPostponedHide?.cancel()
         mode = .normal
         overlay.hide()
-        if settings.isPaused {
-            state = .paused(settings.pauseDescription ?? "Paused")
-        } else {
-            state = .active
-        }
-        logger.log("Popup dismissed")
-        if wasAwayCountdown {
-            awaySource?.recordAwayCountdownCanceledByActivity()
-        }
-        schedule(after: 5)
-    }
-
-    public func dismissPopupFromScreenEdge() {
-        let wasAwayCountdown = isAwayCountdown
-        pendingPostponedHide?.cancel()
-        mode = .normal
-        overlay.hide()
-        if settings.isPaused {
-            state = .paused(settings.pauseDescription ?? "Paused")
-        } else {
-            state = .active
-        }
-        logger.log("Popup hidden by cursor at screen edge")
+        state = restingState
+        logger.log(message)
         if wasAwayCountdown {
             awaySource?.recordAwayCountdownCanceledByActivity()
         }
@@ -242,7 +235,7 @@ public final class IdleMonitor {
         settings.pause(for: seconds)
         mode = .normal
         overlay.showPostponed(message: "Lock postponed for \(DurationFormatter.compact(seconds))")
-        state = .paused(settings.pauseDescription ?? "Paused")
+        state = restingState
         logger.log("Snoozed for \(Int(seconds))s")
         schedulePostponedHide()
         schedule(after: 5)
@@ -258,8 +251,8 @@ public final class IdleMonitor {
             testTick(deadline: deadline)
         case .verifyingLock(let referenceIdle, let deadline):
             verifyingLockTick(referenceIdle: referenceIdle, deadline: deadline)
-        case .locked(let referenceIdle):
-            lockedTick(referenceIdle: referenceIdle)
+        case .locked:
+            lockedTick()
         case .lockFailed(let referenceIdle):
             lockFailedTick(referenceIdle: referenceIdle)
         }
@@ -276,7 +269,7 @@ public final class IdleMonitor {
 
         settings.clearExpiredPause()
         do {
-            let idle = try idleReader.idleSeconds()
+            let idle = try scheduleIdleSeconds()
             lastHIDError = nil
             let lockSchedule = currentSchedule(idle: idle)
             let decision = IdleStateMachine.decision(
@@ -301,11 +294,11 @@ public final class IdleMonitor {
     private func handle(decision: IdleMonitorDecision, idleSeconds: TimeInterval, awayReason: String?) {
         switch decision {
         case .paused(let reason):
-            overlay.hide()
+            hideOverlayUnlessPostponed()
             state = .paused(reason)
             schedule(after: 5)
         case .active(let nextPoll):
-            overlay.hide()
+            hideOverlayUnlessPostponed()
             state = .active
             schedule(after: nextPoll)
         case .countdown(let remaining):
@@ -316,16 +309,18 @@ public final class IdleMonitor {
             } else {
                 logger.log("Idle threshold reached; locking")
             }
-            beginLock(referenceIdle: idleSeconds)
+            beginAutomaticLock(referenceIdle: idleSeconds, awayReason: awayReason)
         }
     }
 
     private func startCountdown(remaining: TimeInterval, startIdle: TimeInterval, awayReason: String?) {
+        pendingPostponedHide?.cancel()
         let rounded = CountdownClock.displaySeconds(remaining: remaining)
         let deadline = Date().addingTimeInterval(TimeInterval(rounded))
         mode = .countdown(startIdle: startIdle, deadline: deadline, awayReason: awayReason)
         if settings.soundEnabled {
-            NSSound.beep()
+            // Not NSSound.beep(): that is the system alert sound macOS also plays for a rejected keypress.
+            NSSound(named: NSSound.Name("Submarine"))?.play()
         }
         if let awayReason {
             logger.log("Away countdown started remaining=\(rounded)s idle=\(Int(startIdle))s reason=\(awayReason)")
@@ -339,7 +334,7 @@ public final class IdleMonitor {
 
     private func countdownTick(startIdle: TimeInterval, deadline: Date, awayReason: String?) {
         do {
-            let idle = try idleReader.idleSeconds()
+            let idle = try scheduleIdleSeconds()
             if IdleStateMachine.shouldCancelCountdown(currentIdle: idle, countdownStartIdle: startIdle) {
                 if isCursorAtScreenEdge() {
                     logger.log("Countdown canceled by HID activity at screen edge; popup hidden")
@@ -359,7 +354,7 @@ public final class IdleMonitor {
             let rounded = CountdownClock.displaySeconds(until: deadline)
             if rounded <= 0 {
                 logger.log("Countdown reached zero; locking")
-                lockNow()
+                beginAutomaticLock(referenceIdle: nil, awayReason: awayReason)
                 return
             }
 
@@ -375,8 +370,8 @@ public final class IdleMonitor {
         }
     }
 
-    /// Applies an away mode change. Leaving shortens a running countdown but never lengthens it. Coming
-    /// back cancels an away countdown unless the normal schedule would be counting down too.
+    /// Applies an away mode change. Leaving shortens a running countdown but never lengthens it. A trusted
+    /// device or network coming back cancels an away countdown and starts the lock delay over.
     public func awayStatusDidChange(_ change: AwayChange) {
         if change.previous.isAway != change.current.isAway {
             awayStartIdle = nil
@@ -389,11 +384,12 @@ public final class IdleMonitor {
             return
         }
 
-        let idle = (try? idleReader.idleSeconds()) ?? startIdle
+        let idle = (try? scheduleIdleSeconds()) ?? startIdle
         let reason = change.current.isAway ? change.current.reason : nil
         let adjustment = AwaySchedule.countdownAdjustment(
             isAway: change.current.isAway,
             countdownWasAway: awayReason != nil,
+            cameBack: change.cameBack != nil,
             remaining: deadline.timeIntervalSinceNow,
             idle: idle,
             schedule: currentSchedule(idle: idle),
@@ -403,7 +399,12 @@ public final class IdleMonitor {
 
         switch adjustment {
         case .cancel:
-            logger.log(Self.awayClearedLogMessage(change.clearedBy))
+            logger.log(Self.awayClearedLogMessage(change.cameBack ?? change.clearedBy))
+            if change.cameBack != nil {
+                // Without a fresh start, late in the idle cycle the normal countdown would open again at once.
+                returnIdle = try? idleReader.idleSeconds()
+                logger.log("Lock delay now counts from this return until the keyboard or mouse is used")
+            }
             cancelCountdown(showPostponed: false)
             state = .active
             schedule(after: 1)
@@ -450,6 +451,11 @@ public final class IdleMonitor {
         }
     }
 
+    /// Paused while a pause runs, otherwise active.
+    private var restingState: IdleLockRunState {
+        settings.isPaused ? .paused(settings.pauseDescription ?? "Paused") : .active
+    }
+
     private var isAwayCountdown: Bool {
         if case .countdown(_, _, let awayReason) = mode {
             return awayReason != nil
@@ -468,6 +474,16 @@ public final class IdleMonitor {
             awayReason: away.isAway ? (away.reason ?? "Away") : nil,
             awayStartIdle: awayStartIdle
         )
+    }
+
+    /// HID idle time, counted from a return that canceled an away countdown.
+    private func scheduleIdleSeconds() throws -> TimeInterval {
+        let idle = try idleReader.idleSeconds()
+        // Keyboard or mouse use drops HID idle time below the return, which ends the fresh start.
+        if let returnIdle, idle < returnIdle {
+            self.returnIdle = nil
+        }
+        return idle - (returnIdle ?? 0)
     }
 
     private func testTick(deadline: Date) {
@@ -496,7 +512,7 @@ public final class IdleMonitor {
         case .waiting:
             schedule(after: 0.25)
         case .confirmed:
-            confirmHostLock(referenceIdle: referenceIdle)
+            confirmHostLock()
         case .failed:
             let message = "This Mac did not confirm that it locked. Automatic retries are stopped until local keyboard or mouse activity is detected."
             logger.log("Lock request was not confirmed; automatic retry suppressed")
@@ -506,23 +522,17 @@ public final class IdleMonitor {
         }
     }
 
-    private func lockedTick(referenceIdle: TimeInterval?) {
-        switch sessionLockReader.currentState() {
-        case .locked, .unavailable:
+    private func lockedTick() {
+        if sessionLockReader.currentState() == .unlocked {
+            handleSessionUnlockedSignal()
+        } else {
             schedule(after: 2)
-            return
-        case .unlocked:
-            logger.log("Host session unlocked; monitoring rearmed")
-            mode = .normal
-            state = .active
-            awaySource?.recordUnlock()
-            schedule(after: 0.25)
         }
     }
 
     private func lockFailedTick(referenceIdle: TimeInterval?) {
         if sessionLockReader.currentState() == .locked {
-            confirmHostLock(referenceIdle: referenceIdle)
+            confirmHostLock()
             return
         }
 
@@ -535,7 +545,7 @@ public final class IdleMonitor {
 
     private func rearmAfterUserActivity(referenceIdle: TimeInterval, logMessage: String) {
         do {
-            let idle = try idleReader.idleSeconds()
+            let idle = try scheduleIdleSeconds()
             guard LockAttemptGuard.detectedUserActivity(currentIdle: idle, referenceIdle: referenceIdle) else {
                 schedule(after: 1)
                 return
@@ -549,11 +559,15 @@ public final class IdleMonitor {
         }
     }
 
-    private func confirmHostLock(referenceIdle: TimeInterval?) {
+    private func confirmHostLock() {
         guard case .locked = mode else {
             logger.log("Host session lock confirmed")
-            mode = .locked(referenceIdle: referenceIdle)
+            // A lock from outside Lock Anyway can land mid-countdown; don't leave that popup frozen for after unlock.
+            pendingPostponedHide?.cancel()
+            overlay.hide()
+            mode = .locked
             state = .locked
+            awaySource?.recordLock()
             schedule(after: 2)
             return
         }
@@ -570,7 +584,7 @@ public final class IdleMonitor {
             object: nil,
             queue: nil
         ) { [weak self] _ in
-            DispatchQueue.main.async { self?.handleSessionLockedSignal() }
+            DispatchQueue.main.async { self?.confirmHostLock() }
         })
         sessionObserverTokens.append(distributed.addObserver(
             forName: Notification.Name("com.apple.screenIsUnlocked"),
@@ -586,7 +600,7 @@ public final class IdleMonitor {
             object: nil,
             queue: nil
         ) { [weak self] _ in
-            DispatchQueue.main.async { self?.handleSessionLockedSignal() }
+            DispatchQueue.main.async { self?.confirmHostLock() }
         })
         sessionObserverTokens.append(workspace.addObserver(
             forName: NSWorkspace.sessionDidBecomeActiveNotification,
@@ -610,22 +624,16 @@ public final class IdleMonitor {
         sessionObserverTokens.removeAll()
     }
 
-    private func handleSessionLockedSignal() {
-        let referenceIdle: TimeInterval?
-        switch mode {
-        case .verifyingLock(let idle, _), .lockFailed(let idle), .locked(let idle):
-            referenceIdle = idle
-        default:
-            referenceIdle = nil
-        }
-        confirmHostLock(referenceIdle: referenceIdle)
-    }
-
     private func handleSessionUnlockedSignal() {
         guard case .locked = mode else {
             return
         }
         logger.log("Host session unlocked; monitoring rearmed")
+        if let lock = automaticLock, Date().timeIntervalSince(lock.at) < Self.quickUnlockSeconds {
+            settings.recordQuickUnlock(reason: lock.reason)
+            logger.log("Unlocked within \(Int(Self.quickUnlockSeconds))s of an automatic lock (\(lock.reason)); counted as locked while you were here")
+        }
+        automaticLock = nil
         mode = .normal
         state = .active
         awaySource?.recordUnlock()
@@ -643,13 +651,29 @@ public final class IdleMonitor {
         }
     }
 
-    private func schedulePostponedHide() {
+    private func schedulePostponedHide(after delay: TimeInterval = 3) {
         pendingPostponedHide?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            self?.overlay.hide()
+            guard let self else {
+                return
+            }
+            // Someone reaching for extra time keeps the card until the pointer leaves it.
+            if self.overlay.isPointerOverCard {
+                self.schedulePostponedHide(after: 1)
+            } else {
+                self.pendingPostponedHide = nil
+                self.overlay.hide()
+            }
         }
         pendingPostponedHide = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    /// Polling clears leftover popups, but a postponed card closes on its own timer.
+    private func hideOverlayUnlessPostponed() {
+        if pendingPostponedHide?.isCancelled ?? true {
+            overlay.hide()
+        }
     }
 
     private func isCursorAtScreenEdge() -> Bool {

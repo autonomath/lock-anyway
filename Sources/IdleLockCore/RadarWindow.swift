@@ -2,16 +2,19 @@ import AppKit
 import SwiftUI
 
 /// A window that places nearby Bluetooth devices, tags, and Wi-Fi networks around the Mac by signal strength.
-public final class RadarWindowController: NSObject, NSWindowDelegate {
+@MainActor
+final class RadarWindowController: NSObject, NSWindowDelegate {
     private let awayMonitor: AwayMonitor
     private var window: NSWindow?
+    /// Between show() and close. A minimized window still counts as open.
+    private var isOpen = false
 
-    public init(awayMonitor: AwayMonitor) {
+    init(awayMonitor: AwayMonitor) {
         self.awayMonitor = awayMonitor
         super.init()
     }
 
-    public func show() {
+    func show() {
         if window == nil {
             let hosting = NSHostingController(rootView: SignalRadarView(away: awayMonitor))
             let created = NSWindow(contentViewController: hosting)
@@ -23,13 +26,28 @@ public final class RadarWindowController: NSObject, NSWindowDelegate {
             created.center()
             window = created
         }
+        isOpen = true
         awayMonitor.beginRadar()
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    public func windowWillClose(_ notification: Notification) {
+    func windowWillClose(_ notification: Notification) {
+        isOpen = false
         awayMonitor.endRadar()
+    }
+
+    /// The radar's full Bluetooth scan and once-a-second refresh run only while some of the window is on screen,
+    /// so a minimized radar, one on another Space, or one hidden behind other windows costs nothing.
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        guard isOpen, let window else {
+            return
+        }
+        if window.occlusionState.contains(.visible) {
+            awayMonitor.beginRadar()
+        } else {
+            awayMonitor.endRadar()
+        }
     }
 }
 
@@ -116,7 +134,11 @@ struct RadarDecision: Equatable {
         rule = explanation.rule
         if status.isSuspended {
             tone = .attention
-            headline = "Away mode is paused until a trusted device or network is back."
+            if case .paused = status.suspension {
+                headline = "Away mode is paused until this Mac next locks."
+            } else {
+                headline = "Away mode is paused until a trusted device or network is back."
+            }
         } else if status.isAway {
             tone = .away
             headline = "Away now: \(explanation.reason)."
@@ -283,9 +305,9 @@ private extension RadarBlip {
         return isNamed ? 22 : 9
     }
 
-    /// Tags show how long ago they last reported. Trusted tags also say "not heard yet" before their first one.
+    /// Shows how long ago a broadcast was last heard. Trusted tags also say "not heard yet" before their first one.
     var showsHeardTime: Bool {
-        reportWindow != nil || (kind.isTag && lastHeard != nil)
+        reportWindow != nil || lastHeard != nil
     }
 
     /// True once a trusted tag has been quiet longer than away mode allows.
@@ -298,7 +320,7 @@ private extension RadarBlip {
 
     var heardHelp: String {
         guard let reportWindow else {
-            return "Time since this tag\u{2019}s last report."
+            return kind.isTag ? "Time since this tag\u{2019}s last report." : "Time since this device\u{2019}s broadcast was last heard."
         }
         return "Time since this tag\u{2019}s last report. After \(ReportClock.clock(reportWindow)) without one, away mode counts it as gone and the time turns red."
     }
@@ -376,8 +398,15 @@ private struct SignalRadarView: View {
                 away.setRangeThreshold(threshold, forDeviceID: id)
                 away.refreshRadar()
             },
+            setGoneAfter: { id, seconds in
+                away.setGoneAfter(seconds, forDeviceID: id)
+                away.refreshRadar()
+            },
             signal: { id in
                 away.currentSignal(forDeviceID: id)
+            },
+            heard: { id in
+                away.heardHistory(forDeviceID: id)
             }
         )
     }
@@ -390,8 +419,12 @@ private struct SignalRadarContent: View {
     let perform: (RadarBlip.Action, Int?) -> Void
     /// Saves a trusted device's range edge, in dBm.
     let setRange: (String, Int) -> Void
+    /// Saves how long a trusted tag may go without a report.
+    let setGoneAfter: (String, TimeInterval) -> Void
     /// A trusted device's signal right now, for the range editor.
     let signal: (String) -> Int?
+    /// When a trusted device was heard lately, for the range editor's chart.
+    let heard: (String) -> HeardHistory?
     @State private var filter: RadarFilter = .all
     @State private var selection: String?
     /// The row just clicked in the list. It is already in view, so selecting it must not scroll the list.
@@ -493,7 +526,9 @@ private struct SignalRadarContent: View {
                                 },
                                 perform: perform,
                                 setRange: setRange,
-                                currentSignal: signal
+                                setGoneAfter: setGoneAfter,
+                                currentSignal: signal,
+                                heard: heard
                             )
                             .id(blip.id)
                         }
@@ -1025,7 +1060,9 @@ private struct RadarRow: View {
     let select: () -> Void
     let perform: (RadarBlip.Action, Int?) -> Void
     let setRange: (String, Int) -> Void
+    let setGoneAfter: (String, TimeInterval) -> Void
     let currentSignal: (String) -> Int?
+    let heard: (String) -> HeardHistory?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -1036,7 +1073,15 @@ private struct RadarRow: View {
                     Text("Nearby at")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    RadarRangeButton(blip: blip, threshold: edge, select: select, setRange: setRange, signal: currentSignal)
+                    RadarRangeButton(
+                        blip: blip,
+                        threshold: edge,
+                        select: select,
+                        setRange: setRange,
+                        setGoneAfter: setGoneAfter,
+                        signal: currentSignal,
+                        heard: heard
+                    )
                 }
                 .padding(.leading, 40)
             }
@@ -1114,7 +1159,9 @@ private struct RadarRangeButton: View {
     let threshold: Int
     let select: () -> Void
     let setRange: (String, Int) -> Void
+    let setGoneAfter: (String, TimeInterval) -> Void
     let signal: (String) -> Int?
+    let heard: (String) -> HeardHistory?
     @State private var isEditing = false
 
     var body: some View {
@@ -1136,8 +1183,11 @@ private struct RadarRangeButton: View {
                 name: blip.title,
                 isTag: blip.kind.isTag,
                 threshold: threshold,
+                goneAfter: blip.goneAfter,
                 signal: { signal(blip.id) },
-                save: { setRange(blip.id, $0) }
+                save: { setRange(blip.id, $0) },
+                saveGoneAfter: { setGoneAfter(blip.id, $0) },
+                heard: { heard(blip.id) }
             )
         }
     }

@@ -9,8 +9,8 @@ public enum BluetoothRadioState: Equatable {
     case unsupported
 }
 
-public enum BluetoothAccess {
-    public static var isDenied: Bool {
+enum BluetoothAccess {
+    static var isDenied: Bool {
         switch CBManager.authorization {
         case .denied, .restricted:
             return true
@@ -19,7 +19,7 @@ public enum BluetoothAccess {
         }
     }
 
-    public static var isNotDetermined: Bool {
+    static var isNotDetermined: Bool {
         CBManager.authorization == .notDetermined
     }
 }
@@ -35,6 +35,8 @@ public struct NearbyBLEDevice: Equatable, Identifiable {
     public var companyID: UInt16?
     /// For Apple broadcasts, the message type, such as 0x07 for AirPods or Beats.
     public var appleType: UInt8?
+    /// When this device's broadcast was last heard. Set for the radar only.
+    public var lastSeen: Date?
 
     public init(
         identifier: UUID,
@@ -44,7 +46,8 @@ public struct NearbyBLEDevice: Equatable, Identifiable {
         isApple: Bool,
         isResolving: Bool,
         companyID: UInt16? = nil,
-        appleType: UInt8? = nil
+        appleType: UInt8? = nil,
+        lastSeen: Date? = nil
     ) {
         self.identifier = identifier
         self.name = name
@@ -54,6 +57,7 @@ public struct NearbyBLEDevice: Equatable, Identifiable {
         self.isResolving = isResolving
         self.companyID = companyID
         self.appleType = appleType
+        self.lastSeen = lastSeen
     }
 
     public var id: UUID {
@@ -89,12 +93,16 @@ public struct NearbyBLEDevice: Equatable, Identifiable {
 public struct BLETrackingStatus: Equatable {
     public var sighting: BLESighting
     public var hasBeenSeen: Bool
+    /// When the device's broadcast was last heard; nil while connected.
+    public var lastHeard: Date? = nil
 }
 
 /// Tracks trusted BLE devices such as an iPhone or Apple Watch by keeping a connection open and reading
 /// its signal strength, and lists nearby devices for the device picker. Creating it starts Bluetooth use,
 /// so macOS may ask for Bluetooth access the first time.
-public final class BLEProximityTracker: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate {
+/// Main thread only. The central manager delivers on the main queue, and the conformances check that at run time.
+@MainActor
+public final class BLEProximityTracker: NSObject, @preconcurrency CBCentralManagerDelegate, @preconcurrency CBPeripheralDelegate {
     private static let deviceInformationService = CBUUID(string: "180A")
     private static let modelNumberCharacteristic = CBUUID(string: "2A24")
     private static let maximumProbes = 3
@@ -154,7 +162,7 @@ public final class BLEProximityTracker: NSObject, CBCentralManagerDelegate, CBPe
     }
 
     public var onChange: (() -> Void)?
-    public var onRadioStateChange: ((_ old: BluetoothRadioState, _ new: BluetoothRadioState) -> Void)?
+    public var onRadioStateChange: ((BluetoothRadioState) -> Void)?
     public var onIdentityChange: ((_ oldID: String, _ newID: String) -> Void)?
     public var log: ((String) -> Void)?
     /// Finding a device again under a new identity happens only while someone is using this Mac, when the
@@ -174,6 +182,8 @@ public final class BLEProximityTracker: NSObject, CBCentralManagerDelegate, CBPe
     private var follower = TrackerFollower()
     private var trackerNames: [String: String] = [:]
     private var trackerTypes: Set<TrackerType> = []
+    /// Names of trusted paired devices, which also count as nearby from a broadcast carrying their name.
+    private var accessoryNames: [String] = []
     private var pickerActive = false
     private var scanMode: ScanMode = .off
     private var scanWindowEnd: Date?
@@ -185,12 +195,10 @@ public final class BLEProximityTracker: NSObject, CBCentralManagerDelegate, CBPe
     private var lastTrackerPublish = Date.distantPast
     private var ambiguityLogged: Set<String> = []
 
-    public var isRunning: Bool {
-        central != nil
-    }
-
     deinit {
-        stop()
+        MainActor.assumeIsolated {
+            stop()
+        }
     }
 
     public func start() {
@@ -205,13 +213,17 @@ public final class BLEProximityTracker: NSObject, CBCentralManagerDelegate, CBPe
         )
 
         let maintenance = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
-            self?.maintain()
+            MainActor.assumeIsolated {
+                self?.maintain()
+            }
         }
         RunLoop.main.add(maintenance, forMode: .common)
         maintenanceTimer = maintenance
 
         let rssi = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
-            self?.readConnectedRSSI()
+            MainActor.assumeIsolated {
+                self?.readConnectedRSSI()
+            }
         }
         RunLoop.main.add(rssi, forMode: .common)
         rssiTimer = rssi
@@ -277,6 +289,7 @@ public final class BLEProximityTracker: NSObject, CBCentralManagerDelegate, CBPe
         }
 
         tracked = updated
+        accessoryNames = devices.filter { $0.kind == .accessory }.map(\.name)
 
         let trackers = devices.filter { $0.kind == .tracker && $0.trackerType != nil }
         trackerNames = Dictionary(trackers.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
@@ -301,7 +314,20 @@ public final class BLEProximityTracker: NSObject, CBCentralManagerDelegate, CBPe
         } else {
             sighting = .notSeen
         }
-        return BLETrackingStatus(sighting: sighting, hasBeenSeen: entry.hasBeenSeen)
+        return BLETrackingStatus(
+            sighting: sighting,
+            hasBeenSeen: entry.hasBeenSeen,
+            lastHeard: entry.isConnected ? nil : entry.lastAdvertisement?.at
+        )
+    }
+
+    /// The latest broadcast whose name matches a trusted paired device. Phones change their Bluetooth address,
+    /// so several broadcasts can carry the name; the most recent one wins.
+    public func lastBroadcast(named name: String) -> (rssi: Int, at: Date)? {
+        discoveries
+            .filter { identifier, discovery in SignalRadar.nameMatches(discovery.name ?? identities[identifier]?.name, accessory: name) }
+            .max { $0.value.lastSeen < $1.value.lastSeen }
+            .map { ($0.value.rssi, $0.value.lastSeen) }
     }
 
     public func trackerStatus(forDeviceID id: String) -> TrackerStatus? {
@@ -324,7 +350,8 @@ public final class BLEProximityTracker: NSObject, CBCentralManagerDelegate, CBPe
                 isApple: discovery.isApple,
                 isResolving: probes[identifier] != nil,
                 companyID: discovery.companyID,
-                appleType: discovery.appleType
+                appleType: discovery.appleType,
+                lastSeen: discovery.lastSeen
             )
         }
     }
@@ -336,7 +363,7 @@ public final class BLEProximityTracker: NSObject, CBCentralManagerDelegate, CBPe
 
     /// Starts following the tag identity picked in the device picker.
     public func followTracker(deviceID: String, identifier: String) {
-        follower.follow(deviceID: deviceID, identifier: identifier, now: Date())
+        follower.follow(deviceID: deviceID, identifier: identifier)
         publishNearbyTrackers(force: true)
         onChange?()
     }
@@ -404,7 +431,7 @@ public final class BLEProximityTracker: NSObject, CBCentralManagerDelegate, CBPe
         }
 
         if oldState != newState {
-            onRadioStateChange?(oldState, newState)
+            onRadioStateChange?(newState)
         }
         onChange?()
     }
@@ -669,7 +696,8 @@ public final class BLEProximityTracker: NSObject, CBCentralManagerDelegate, CBPe
         }
 
         let anyLost = tracked.values.contains { !$0.isConnected }
-        var wantsScan = pickerActive
+        // shortcut: listens continuously for trusted paired devices' names even while they are connected; pass connection state in if the scan's battery cost matters.
+        var wantsScan = pickerActive || !accessoryNames.isEmpty
         if anyLost {
             if let end = scanWindowEnd {
                 if now < end {

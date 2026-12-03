@@ -3,6 +3,8 @@ import Foundation
 public final class IdleLockLogger {
     public static let defaultLogURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Logs/LockAnyway.log")
+    /// Past this size the log becomes LockAnyway.log.1, replacing the older one, so it never grows without end.
+    public static let maxBytes: UInt64 = 5_000_000
 
     public let logURL: URL
     private let queue = DispatchQueue(label: "com.user.IdleLock.logger")
@@ -23,6 +25,12 @@ public final class IdleLockLogger {
                     at: logURL.deletingLastPathComponent(),
                     withIntermediateDirectories: true
                 )
+                if let size = try? FileManager.default.attributesOfItem(atPath: logURL.path)[.size] as? UInt64, size >= Self.maxBytes {
+                    let backup = logURL.appendingPathExtension("1")
+                    try? FileManager.default.removeItem(at: backup)
+                    // A failed move keeps appending to the full file rather than losing the line.
+                    try? FileManager.default.moveItem(at: logURL, to: backup)
+                }
                 if !FileManager.default.fileExists(atPath: logURL.path) {
                     FileManager.default.createFile(atPath: logURL.path, contents: nil)
                 }

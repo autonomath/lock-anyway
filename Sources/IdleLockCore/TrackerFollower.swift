@@ -68,16 +68,13 @@ public struct NearbyTracker: Equatable, Identifiable {
 public struct TrackerStatus: Equatable {
     /// `.advertising(rssi:)` while the tag's last report is inside its report window, otherwise `.notSeen`.
     public var sighting: BLESighting
-    /// True while Lock Anyway follows a Bluetooth identity for this tag.
-    public var isFollowing: Bool
     /// True after launch or a return while Lock Anyway is still waiting for the tag to arrive.
     public var isSearching: Bool
     /// When the tag last reported under the identity Lock Anyway follows or last followed.
     public var lastReport: Date?
 
-    public init(sighting: BLESighting, isFollowing: Bool, isSearching: Bool, lastReport: Date? = nil) {
+    public init(sighting: BLESighting, isSearching: Bool, lastReport: Date? = nil) {
         self.sighting = sighting
-        self.isFollowing = isFollowing
         self.isSearching = isSearching
         self.lastReport = lastReport
     }
@@ -130,6 +127,8 @@ public struct TrackerFollower: Equatable {
         var deviceID: String
         var type: TrackerType
         var threshold: Int
+        /// How long without a report before the tag counts as gone.
+        var window: TimeInterval
         var phase: Phase
         var followed: String?
         var previous: String?
@@ -145,6 +144,13 @@ public struct TrackerFollower: Equatable {
 
         var rssi: Int? {
             BLEProximity.smoothed(samples)
+        }
+
+        /// A handoff ends this long after the old identity's last report, stretched by however much the user
+        /// lengthened the report window, so a longer window is never cut short by a handoff giving up.
+        var handoffWindow: TimeInterval {
+            (type == .findMy ? AwayDefaults.findMyHandoffWindowSeconds : AwayDefaults.smartTagHandoffWindowSeconds)
+                + max(0, window - type.reportWindow)
         }
 
         mutating func clearHandoff() {
@@ -180,12 +186,14 @@ public struct TrackerFollower: Equatable {
             newOrder.append(device.id)
             if var track = tracks[device.id], track.type == type {
                 track.threshold = device.rangeThreshold
+                track.window = device.reportWindow ?? type.reportWindow
                 updated[device.id] = track
             } else {
                 updated[device.id] = Track(
                     deviceID: device.id,
                     type: type,
                     threshold: device.rangeThreshold,
+                    window: device.reportWindow ?? type.reportWindow,
                     phase: .searching,
                     returnWindow: Self.returnWindow(for: type, at: now)
                 )
@@ -196,7 +204,7 @@ public struct TrackerFollower: Equatable {
     }
 
     /// Starts following the identity picked in the device picker.
-    public mutating func follow(deviceID: String, identifier: String, now: Date) {
+    public mutating func follow(deviceID: String, identifier: String) {
         guard var track = tracks[deviceID], let sighting = sightings[identifier], sighting.type == track.type, !isFollowed(identifier) else {
             return
         }
@@ -275,14 +283,14 @@ public struct TrackerFollower: Equatable {
                 if track.phase == .handoff, let wanted = track.handoffCounter, wanted >= counter {
                     continue
                 }
-                let heardRecently = track.lastReport.map { now.timeIntervalSince($0) <= track.type.reportWindow } ?? false
+                let heardRecently = track.lastReport.map { now.timeIntervalSince($0) <= track.window } ?? false
                 if heardRecently {
                     if track.phase == .following {
                         track.handoffMinFirstSeen = (track.lastReport ?? now).addingTimeInterval(-AwayDefaults.trackerHandoffFirstSeenSlackSeconds)
                     }
                     track.phase = .handoff
                     track.handoffCounter = counter
-                    let deadline = now.addingTimeInterval(AwayDefaults.smartTagHandoffWindowSeconds)
+                    let deadline = now.addingTimeInterval(track.handoffWindow)
                     track.handoffDeadline = max(track.handoffDeadline ?? deadline, deadline)
                 } else {
                     events.append(stopFollowing(&track))
@@ -321,9 +329,7 @@ public struct TrackerFollower: Equatable {
             }
             track.phase = .handoff
             track.handoffMinFirstSeen = last.addingTimeInterval(-AwayDefaults.trackerHandoffFirstSeenSlackSeconds)
-            track.handoffDeadline = last.addingTimeInterval(
-                track.type == .findMy ? AwayDefaults.findMyHandoffWindowSeconds : AwayDefaults.smartTagHandoffWindowSeconds
-            )
+            track.handoffDeadline = last.addingTimeInterval(track.handoffWindow)
             track.handoffCounter = nil
             tracks[deviceID] = track
         }
@@ -353,12 +359,11 @@ public struct TrackerFollower: Equatable {
             return nil
         }
         let heard = track.followed != nil
-            && track.lastReport.map { now.timeIntervalSince($0) <= track.type.reportWindow } == true
+            && track.lastReport.map { now.timeIntervalSince($0) <= track.window } == true
         let searching = (track.phase == .searching || track.phase == .lost)
             && track.returnWindow.map { now <= $0.end } == true
         return TrackerStatus(
             sighting: heard ? .advertising(rssi: track.rssi ?? -127) : .notSeen,
-            isFollowing: track.followed != nil,
             isSearching: searching,
             lastReport: track.lastReport
         )
@@ -433,7 +438,7 @@ public struct TrackerFollower: Equatable {
                   !taken.contains(identifier),
                   identifier != track.followed,
                   sighting.firstSeen >= minFirstSeen,
-                  now.timeIntervalSince(sighting.lastSeen) <= track.type.reportWindow
+                  now.timeIntervalSince(sighting.lastSeen) <= track.window
             else {
                 return nil
             }
@@ -463,7 +468,7 @@ public struct TrackerFollower: Equatable {
                 && !taken.contains(identifier)
                 && window.contains(sighting.firstSeen)
                 && sighting.rssi >= track.threshold + AwayDefaults.rangeHysteresis
-                && now.timeIntervalSince(sighting.lastSeen) <= track.type.reportWindow
+                && now.timeIntervalSince(sighting.lastSeen) <= track.window
         }
         .sorted { lhs, rhs in
             let leftMatches = track.hint == nil || lhs.value.hint == track.hint
@@ -480,14 +485,15 @@ public struct TrackerFollower: Equatable {
     }
 
     /// Tags of the track's kind heard clearly inside its range edge, strongest first, whenever they first
-    /// reported.
+    /// reported. They must be as fresh as `isClearlyInRange` asks, or the follower would switch to a tag
+    /// about to go stale and then away from it a second later, over and over.
     private func closeCandidates(for track: Track, now: Date, taken: Set<String>) -> [String] {
         sightings.filter { identifier, sighting in
             sighting.type == track.type
                 && !taken.contains(identifier)
                 && identifier != track.followed
                 && sighting.rssi >= track.threshold + AwayDefaults.rangeHysteresis
-                && now.timeIntervalSince(sighting.lastSeen) <= track.type.reportWindow
+                && now.timeIntervalSince(sighting.lastSeen) <= track.window - AwayDefaults.trackerDecisionMarginSeconds
                 && isSettled(identifier, now: now)
         }
         .sorted { lhs, rhs in
@@ -501,7 +507,7 @@ public struct TrackerFollower: Equatable {
         guard let rssi = track.rssi, let last = track.lastReport, track.followed != nil else {
             return false
         }
-        return now.timeIntervalSince(last) <= track.type.reportWindow - AwayDefaults.trackerDecisionMarginSeconds
+        return now.timeIntervalSince(last) <= track.window - AwayDefaults.trackerDecisionMarginSeconds
             && rssi >= track.threshold + AwayDefaults.rangeHysteresis
     }
 
@@ -557,10 +563,16 @@ public struct TrackerFollower: Equatable {
             }
             // Decide before the old identity's last report leaves its window, so waiting never reads as missing.
             let lastHeardLimit = (track.lastReport ?? now)
-                .addingTimeInterval(track.type.reportWindow - AwayDefaults.trackerDecisionMarginSeconds)
+                .addingTimeInterval(track.window - AwayDefaults.trackerDecisionMarginSeconds)
             let decisionDeadline = min(track.handoffDeadline ?? now, lastHeardLimit)
             let atDeadline = now >= decisionDeadline
             if !atDeadline, !isSettled(chosen.identifier, now: now) {
+                continue
+            }
+            // The close-tag rule below switches straight back from a candidate it doesn't count as close, so a tag
+            // still clearly in range keeps its identity until it no longer is, instead of looping every second.
+            if isClearlyInRange(track, now: now),
+               !closeCandidates(for: track, now: now, taken: taken).contains(chosen.identifier) {
                 continue
             }
             let closeCall = candidates.count > 1

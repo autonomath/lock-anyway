@@ -618,7 +618,7 @@ do {
     tests.expect(AwaySchedule.updatedStartIdle(previous: 120, idle: 1, isAway: true) == 1, "keyboard or mouse activity starts a new away cycle")
     tests.expect(AwaySchedule.updatedStartIdle(previous: 120, idle: 125, isAway: false) == nil, "leaving away mode clears the cycle")
 
-    func adjustment(isAway: Bool, wasAway: Bool, remaining: TimeInterval, idle: TimeInterval) -> CountdownAdjustment {
+    func adjustment(isAway: Bool, wasAway: Bool, cameBack: Bool = false, remaining: TimeInterval, idle: TimeInterval) -> CountdownAdjustment {
         let schedule = AwaySchedule.schedule(
             normalDelay: 300,
             normalCountdown: 30,
@@ -630,6 +630,7 @@ do {
         return AwaySchedule.countdownAdjustment(
             isAway: isAway,
             countdownWasAway: wasAway,
+            cameBack: cameBack,
             remaining: remaining,
             idle: idle,
             schedule: schedule,
@@ -639,9 +640,24 @@ do {
     }
     tests.expect(adjustment(isAway: true, wasAway: false, remaining: 20, idle: 280) == .shorten(remaining: 10), "leaving during a normal countdown cuts it to 10 seconds")
     tests.expect(adjustment(isAway: true, wasAway: false, remaining: 5, idle: 295) == .unchanged, "leaving never lengthens a nearly finished countdown")
-    tests.expect(adjustment(isAway: false, wasAway: true, remaining: 6, idle: 24) == .cancel, "a returning device cancels an away countdown")
-    tests.expect(adjustment(isAway: false, wasAway: true, remaining: 6, idle: 285) == .continueNormally(remaining: 15), "a returning device hands over to a normal countdown in progress")
-    tests.expect(adjustment(isAway: false, wasAway: false, remaining: 12, idle: 288) == .unchanged, "a normal countdown ignores away changes that do not apply")
+    tests.expect(adjustment(isAway: false, wasAway: true, cameBack: true, remaining: 6, idle: 24) == .cancel, "a returning device cancels an away countdown")
+    tests.expect(
+        adjustment(isAway: false, wasAway: true, cameBack: true, remaining: 6, idle: 285) == .cancel,
+        "a returning device cancels an away countdown even when the normal countdown would be running"
+    )
+    tests.expect(
+        adjustment(isAway: false, wasAway: true, cameBack: true, remaining: 1, idle: 300) == .cancel,
+        "a returning device cancels an away countdown even past the normal delay"
+    )
+    tests.expect(
+        adjustment(isAway: true, wasAway: true, cameBack: true, remaining: 6, idle: 24) == .cancel,
+        "a returning device cancels an away countdown while away mode stays on for another reason"
+    )
+    tests.expect(
+        adjustment(isAway: false, wasAway: true, remaining: 6, idle: 285) == .continueNormally(remaining: 15),
+        "away mode ending for another reason hands over to a normal countdown in progress"
+    )
+    tests.expect(adjustment(isAway: false, wasAway: false, cameBack: true, remaining: 12, idle: 288) == .unchanged, "a normal countdown ignores a returning device")
 }
 
 do {
@@ -676,6 +692,27 @@ do {
     tests.expect(nagGuard.suspension == .unlocked(reason: "AirTag not nearby"), "the pause remembers why")
     nagGuard.signalBecamePresent()
     tests.expect(!nagGuard.isSuspended, "a returning device ends the pause after an unlock")
+
+    var userPause = AwayNagGuard()
+    var phone = TrustedDevice(kind: .accessory, id: "00-00-00-00-00-01", name: "T24")
+    tests.expect(phone.goneAfter == AwayDefaults.graceSeconds, "a device counts as gone after the default wait until one is picked")
+    phone.goneAfterSeconds = 5
+    tests.expect(phone.goneAfter == 5, "a device uses its own counts-as-gone time")
+    let smartTag = TrustedDevice(kind: .tracker, id: TrustedDevice.newTrackerID(), name: "SmartTag", trackerType: .smartTag)
+    tests.expect(smartTag.goneAfter == smartTag.reportWindow, "a tag counts as gone after its report window")
+    let heardAt = Date(timeIntervalSince1970: 0)
+    let heard = HeardHistory(times: [heardAt, heardAt.addingTimeInterval(3), heardAt.addingTimeInterval(13)], staleAfter: 5)
+    tests.expect(
+        heard.gaps(now: heardAt.addingTimeInterval(20)).map(\.seconds) == [3, 10, 7],
+        "the silences between sightings end with the one going on now"
+    )
+    userPause.suspend(.paused(reason: "SmartTag not nearby"))
+    userPause.signalBecamePresent()
+    tests.expect(userPause.isSuspended, "a flickering signal does not end Pause Away Mode")
+    tests.expect(userPause.macLocked() && !userPause.isSuspended, "locking this Mac ends Pause Away Mode")
+    var unlockPause = AwayNagGuard()
+    unlockPause.suspend(.unlocked(reason: "SmartTag not nearby"))
+    tests.expect(!unlockPause.macLocked() && unlockPause.isSuspended, "locking does not touch other pauses")
 
     let tag = TrustedDevice(kind: .tracker, id: TrustedDevice.newTrackerID(), name: "AirTag", trackerType: .findMy)
     let missing = AwaySignalState.away(since: Date(timeIntervalSince1970: 0))
@@ -885,6 +922,53 @@ do {
     )
 }
 
+do {
+    var away = AwayStatus()
+    func header(_ state: IdleLockRunState = .active, nearby: Bool = true, pausedUntil: Date? = nil) -> MenuStatus {
+        MenuStatus(state: state, away: away, nearby: nearby, normalDelay: 600, awayDelay: 15, pausedUntil: pausedUntil, now: Date(timeIntervalSince1970: 0))
+    }
+    tests.expect(header().title == "On" && header().detail == "Locks after 10 min of inactivity", "with away mode off the menu says it is on and gives the delay")
+
+    away.isEnabled = true
+    away.hasSignals = true
+    tests.expect(header().title == "You\u{2019}re here" && header().tone == .here, "a nearby trusted device reads as here")
+    tests.expect(header(nearby: false).title == "Looking for your devices", "nothing heard yet is not called here")
+    away.isAway = true
+    tests.expect(
+        header().title == "You\u{2019}re away" && header().detail == "Locks after 15 sec of inactivity",
+        "away gives the shorter delay that applies now"
+    )
+    away.isAway = false
+    away.suspension = .paused(reason: "SmartTag not nearby")
+    tests.expect(header().title == "Away mode paused" && header().detail == "Locks after 10 min of inactivity", "a paused away mode gives the normal delay")
+
+    tests.expect(
+        header(.paused("Paused for 25 min"), pausedUntil: Date(timeIntervalSince1970: 1_500)).detail == "Locking resumes in 25 min",
+        "a timed pause says when locking resumes"
+    )
+    tests.expect(header(.paused("Paused until resumed")).detail == "Won\u{2019}t lock until you resume", "an open pause says it waits for Resume")
+    tests.expect(header(.countdown(12)).title == "Locking in 12 sec", "the countdown shows in the menu")
+
+    let devices = ["SmartTag", "T24"]
+    away.suspension = nil
+    tests.expect(
+        AwayMenuCaption.text(status: away, devices: devices, networks: [], rule: .all, normalDelay: 600, awayDelay: 15)
+            == "Locks after 15 sec of inactivity once both are gone",
+        "the away caption gives the away delay and the rule"
+    )
+    tests.expect(
+        AwayMenuCaption.condition(devices: devices, networks: ["Home"], rule: .any) == "once any one is gone or this Mac leaves Home"
+            && AwayMenuCaption.condition(devices: [], networks: ["Home", "Office"], rule: .all) == "once this Mac leaves your trusted networks",
+        "the away caption covers the any rule and networks"
+    )
+    away.isEnabled = false
+    tests.expect(
+        AwayMenuCaption.text(status: away, devices: ["SmartTag"], networks: [], rule: .all, normalDelay: 600, awayDelay: 15)
+            == "Off. Turn it on to lock after 15 sec of inactivity once SmartTag is gone",
+        "with away mode off the caption says what turning it on does"
+    )
+}
+
 func hexData(_ hex: String) -> Data {
     var data = Data()
     var index = hex.startIndex
@@ -974,9 +1058,9 @@ do {
     _ = follower.report(identifier: "FD2D049E", advertisement: fm0, rssi: -49, at: tagClock("10:58:00"))
     _ = follower.report(identifier: "05178E17", advertisement: fm1, rssi: -52, at: tagClock("10:58:00"))
     _ = follower.report(identifier: "E50B61DF", advertisement: fm0, rssi: -58, at: tagClock("10:58:00"))
-    follower.follow(deviceID: near.id, identifier: "FD2D049E", now: tagClock("10:58:00"))
-    follower.follow(deviceID: other.id, identifier: "05178E17", now: tagClock("10:58:00"))
-    follower.follow(deviceID: farther.id, identifier: "E50B61DF", now: tagClock("10:58:00"))
+    follower.follow(deviceID: near.id, identifier: "FD2D049E")
+    follower.follow(deviceID: other.id, identifier: "05178E17")
+    follower.follow(deviceID: farther.id, identifier: "E50B61DF")
 
     let reports = [
         TagReport(time: tagClock("10:58:28.4"), id: "FD2D049E", ad: fm0, rssi: -49),
@@ -1029,8 +1113,8 @@ do {
     follower.setTrackers([tag15, tag11], now: tagClock("10:58:27"))
     _ = follower.report(identifier: "513670B7", advertisement: smart(0x15, 0x03627b), rssi: -63, at: tagClock("10:58:27.2"))
     _ = follower.report(identifier: "C76C9E63", advertisement: smart(0x11, 0x03627b), rssi: -63, at: tagClock("10:58:29.3"))
-    follower.follow(deviceID: tag15.id, identifier: "513670B7", now: tagClock("10:58:30"))
-    follower.follow(deviceID: tag11.id, identifier: "C76C9E63", now: tagClock("10:58:30"))
+    follower.follow(deviceID: tag15.id, identifier: "513670B7")
+    follower.follow(deviceID: tag11.id, identifier: "C76C9E63")
 
     let before = [
         TagReport(time: tagClock("10:58:31.0"), id: "C76C9E63", ad: smart(0x11, 0x03627b), rssi: -61),
@@ -1080,7 +1164,7 @@ do {
     var follower = TrackerFollower()
     follower.setTrackers([tag], now: start)
     _ = follower.report(identifier: "OLD", advertisement: fm, rssi: -50, at: start)
-    follower.follow(deviceID: tag.id, identifier: "OLD", now: start)
+    follower.follow(deviceID: tag.id, identifier: "OLD")
     let reports = [
         TagReport(time: start.addingTimeInterval(5), id: "OLD", ad: fm, rssi: -50),
         TagReport(time: start.addingTimeInterval(25), id: "NEW", ad: fm, rssi: -52),
@@ -1107,7 +1191,7 @@ do {
     var follower = TrackerFollower()
     follower.setTrackers([tag], now: start)
     _ = follower.report(identifier: "LEFT", advertisement: fm, rssi: -50, at: start)
-    follower.follow(deviceID: tag.id, identifier: "LEFT", now: start)
+    follower.follow(deviceID: tag.id, identifier: "LEFT")
     let leaving = playTags(&follower, [], from: start.addingTimeInterval(1), to: start.addingTimeInterval(200))
     tests.expect(leaving.contains(.stoppedFollowing(deviceID: tag.id)), "a tag that leaves with you is no longer followed")
     tests.expect(
@@ -1146,7 +1230,7 @@ do {
         var follower = TrackerFollower()
         follower.setTrackers([tag], now: start)
         _ = follower.report(identifier: "NEIGHBOR", advertisement: ad, rssi: followed, at: start)
-        follower.follow(deviceID: tag.id, identifier: "NEIGHBOR", now: start)
+        follower.follow(deviceID: tag.id, identifier: "NEIGHBOR")
         var reports = stride(from: 30.0, through: followedStopsAt, by: 30.0).map {
             TagReport(time: start.addingTimeInterval($0), id: "NEIGHBOR", ad: ad, rssi: followed)
         }
@@ -1174,6 +1258,73 @@ do {
     )
     tests.expect(replay(followed: -58, yours: -52).after == "NEIGHBOR", "a followed tag clearly in range is kept")
     tests.expect(replay(followed: -70, yours: -61).after == "NEIGHBOR", "a tag only just inside the range edge is not enough to switch")
+
+    // Two old identities heard once, strongly, then never again: once they are about to go stale, the
+    // follower must not bounce between them every second, as the log showed on November 9.
+    let flipTag = makeTag(.smartTag, name: "SmartTag", threshold: -64)
+    var flipper = TrackerFollower()
+    flipper.setTrackers([flipTag], now: start)
+    _ = flipper.report(identifier: "FOLLOWED", advertisement: ad, rssi: -70, at: start)
+    _ = flipper.report(identifier: "OLD-1", advertisement: ad, rssi: -50, at: start)
+    _ = flipper.report(identifier: "OLD-2", advertisement: ad, rssi: -52, at: start)
+    flipper.follow(deviceID: flipTag.id, identifier: "FOLLOWED")
+    let flips = playTags(&flipper, [], from: start.addingTimeInterval(1), to: start.addingTimeInterval(262))
+    tests.expect(
+        flips.filter { $0 == .switchedToCloserTag(deviceID: flipTag.id) }.count == 1,
+        "a tag about to go stale is never switched to, so the follower doesn't bounce between old identities"
+    )
+
+    // Your tag reported strongly, then went quiet while a newer, weaker identity kept reporting. Once your tag
+    // had been quiet a minute, the follower handed it to the newer identity and the close-tag rule switched
+    // straight back, every second, as the log showed on November 16.
+    let loopTag = makeTag(.smartTag, name: "SmartTag", threshold: -64)
+    var looper = TrackerFollower()
+    looper.setTrackers([loopTag], now: start)
+    _ = looper.report(identifier: "YOURS", advertisement: ad, rssi: -50, at: start)
+    looper.follow(deviceID: loopTag.id, identifier: "YOURS")
+    let newer = stride(from: 30.0, through: 400.0, by: 10.0).map {
+        TagReport(time: start.addingTimeInterval($0), id: "NEWER", ad: ad, rssi: -60)
+    }
+    var loopMissing = false
+    let loopEvents = playTags(&looper, newer, from: start.addingTimeInterval(1), to: start.addingTimeInterval(400)) { now, follower in
+        let reading = TrackerPresence.reading(status: follower.status(forDeviceID: loopTag.id, now: now), threshold: -64, wasInRange: true)
+        loopMissing = loopMissing || reading.observation == .missing
+    }
+    let handoffs = loopEvents.filter {
+        if case .handedOff = $0 { return true }
+        return false
+    }
+    tests.expect(
+        handoffs.count == 1 && !loopEvents.contains(.switchedToCloserTag(deviceID: loopTag.id)),
+        "a quiet tag still clearly in range is not handed to a weaker identity and back every second (\(handoffs.count) handoffs)"
+    )
+    tests.expect(
+        looper.followedIdentifier(forDeviceID: loopTag.id) == "NEWER" && !loopMissing,
+        "once your tag's last report is about to go stale, the newer identity takes over without reading as missing"
+    )
+
+    var patient = makeTag(.smartTag, name: "SmartTag", threshold: -64)
+    patient.goneAfterSeconds = 600
+    var slow = TrackerFollower()
+    slow.setTrackers([patient], now: start)
+    _ = slow.report(identifier: "QUIET", advertisement: ad, rssi: -50, at: start)
+    slow.follow(deviceID: patient.id, identifier: "QUIET")
+    let quietEvents = playTags(&slow, [], from: start.addingTimeInterval(1), to: start.addingTimeInterval(590))
+    tests.expect(
+        !quietEvents.contains(.stoppedFollowing(deviceID: patient.id))
+            && slow.status(forDeviceID: patient.id, now: start.addingTimeInterval(590))?.sighting == .advertising(rssi: -50)
+            && slow.status(forDeviceID: patient.id, now: start.addingTimeInterval(601))?.sighting == .notSeen,
+        "a tag set to count as gone after 10 minutes stays nearby through 9 quiet minutes"
+    )
+    let saved = try! JSONEncoder().encode([patient])
+    var fields = (try! JSONSerialization.jsonObject(with: saved) as! [[String: Any]])[0]
+    fields["goneAfterSeconds"] = nil
+    let older = try! JSONDecoder().decode([TrustedDevice].self, from: try! JSONSerialization.data(withJSONObject: [fields]))
+    tests.expect(
+        older.first?.goneAfterSeconds == nil && older.first?.reportWindow == 260
+            && (try! JSONDecoder().decode([TrustedDevice].self, from: saved)).first?.reportWindow == 600,
+        "a chosen gone-after time is saved, and tags saved before it existed keep the 4:20 default"
+    )
 }
 
 do {
@@ -1215,8 +1366,8 @@ do {
     let listed = follower.nearbyTrackers(now: start.addingTimeInterval(1))
     tests.expect(listed.map(\.identifier) == ["A", "S"], "the picker lists nearby tags strongest first and hides weak ones")
 
-    follower.follow(deviceID: airTag.id, identifier: "A", now: start)
-    follower.follow(deviceID: smartTag.id, identifier: "S", now: start)
+    follower.follow(deviceID: airTag.id, identifier: "A")
+    follower.follow(deviceID: smartTag.id, identifier: "S")
     tests.expect(
         follower.nearbyTrackers(now: start.addingTimeInterval(1)).map(\.followedBy) == [airTag.id, smartTag.id],
         "the picker knows which trusted tag follows each identity, so it can offer Remove"
@@ -1229,12 +1380,12 @@ do {
     var presence = PresenceTracker()
     tests.expect(presence.update(.missing, now: start, grace: 0).isAway, "away starts as soon as a tag's window passes")
     tests.expect(
-        TrackerPresence.reading(status: TrackerStatus(sighting: .advertising(rssi: -48), isFollowing: true, isSearching: false), threshold: -70, wasInRange: false)
+        TrackerPresence.reading(status: TrackerStatus(sighting: .advertising(rssi: -48), isSearching: false), threshold: -70, wasInRange: false)
             == TrackerReading(observation: .present, text: "Nearby \u{2212}48 dBm", grace: AwayDefaults.graceSeconds, inRange: true),
         "a heard tag in range is nearby"
     )
     tests.expect(
-        TrackerPresence.reading(status: TrackerStatus(sighting: .advertising(rssi: -78), isFollowing: true, isSearching: false), threshold: -70, wasInRange: true).text
+        TrackerPresence.reading(status: TrackerStatus(sighting: .advertising(rssi: -78), isSearching: false), threshold: -70, wasInRange: true).text
             == "Out of range (\u{2212}78 dBm)",
         "a heard tag below its range is out of range"
     )
@@ -1523,8 +1674,8 @@ do {
     tests.expect(
         blips.first { $0.id == phone.id }?.rangeThreshold == phone.rangeThreshold
             && blips.first { $0.id == tag.id }?.rangeThreshold == tag.rangeThreshold
-            && blips.first { $0.id == airPods.id }?.rangeThreshold == nil,
-        "trusted Bluetooth devices and tags carry their range edge; paired accessories, tracked by connection, do not"
+            && blips.first { $0.id == airPods.id }?.rangeThreshold == airPods.rangeThreshold,
+        "every trusted device carries its range edge, including paired accessories judged by their name broadcast"
     )
     tests.expect(
         blips.first { $0.title == "Keyboard" }?.isPresent == nil
@@ -1625,8 +1776,158 @@ do {
     )
 }
 
+do {
+    let settings = AppSettings(defaults: makeDefaults())
+    let morning = tagClock("09:00:00")
+    settings.recordQuickUnlock(reason: "no activity", now: morning)
+    settings.recordQuickUnlock(reason: "no activity", now: morning.addingTimeInterval(60))
+    settings.recordQuickUnlock(reason: "T24 disconnected", now: morning.addingTimeInterval(120))
+    tests.expect(
+        settings.quickUnlocksToday(now: morning.addingTimeInterval(3_600)) == ["no activity": 2, "T24 disconnected": 1],
+        "locks undone within seconds are counted by reason through the day"
+    )
+    let tomorrow = morning.addingTimeInterval(86_400)
+    tests.expect(settings.quickUnlocksToday(now: tomorrow).isEmpty, "the count starts over the next day")
+    settings.recordQuickUnlock(reason: "no activity", now: tomorrow)
+    tests.expect(settings.quickUnlocksToday(now: tomorrow) == ["no activity": 1], "a new day counts from one")
+}
+
+do {
+    // A card 720 by 400 points in the middle of a 1440 by 900 screen. SwiftUI measures from the top left,
+    // the mouse from the bottom left, and a second screen sits to the right.
+    let card = CGRect(x: 360, y: 250, width: 720, height: 400)
+    let main = NSRect(x: 0, y: 0, width: 1440, height: 900)
+    tests.expect(CountdownOverlayController.card(card, in: main, contains: NSPoint(x: 720, y: 450)), "the pointer in the middle of the card is on it")
+    tests.expect(!CountdownOverlayController.card(card, in: main, contains: NSPoint(x: 720, y: 880)), "the pointer near the top of the screen is not on the card")
+    let topCard = CGRect(x: 360, y: 0, width: 720, height: 100)
+    tests.expect(
+        CountdownOverlayController.card(topCard, in: main, contains: NSPoint(x: 720, y: 850))
+            && !CountdownOverlayController.card(topCard, in: main, contains: NSPoint(x: 720, y: 50)),
+        "a card at the top of the screen is found at the top, not the bottom"
+    )
+    let side = NSRect(x: 1440, y: 0, width: 1920, height: 1080)
+    tests.expect(
+        CountdownOverlayController.card(CGRect(x: 600, y: 340, width: 720, height: 400), in: side, contains: NSPoint(x: 2400, y: 540)),
+        "the card on a second screen is found where that screen is"
+    )
+}
+
+final class FakeIdle: IdleTimeReading {
+    var idle: TimeInterval = 0
+    func idleSeconds() throws -> TimeInterval { idle }
+}
+
+final class FakeSession: SessionLockStateReading {
+    var state = SessionLockState.unlocked
+    func currentState() -> SessionLockState { state }
+}
+
+/// Locks by flipping the fake session, the way macOS reports a lock.
+final class FakeLock: LockControlling {
+    let session: FakeSession
+    var requests = 0
+    init(session: FakeSession) { self.session = session }
+    func availability(promptForAccessibility: Bool) -> LockAvailability { .available(.keyboardShortcut) }
+    func lockNow() throws {
+        requests += 1
+        session.state = .locked
+    }
+}
+
+/// Runs the main run loop, where the idle monitor's timers fire, until the condition holds or time runs out.
+func runMainLoop(until condition: () -> Bool, timeout: TimeInterval = 4) -> Bool {
+    let end = Date().addingTimeInterval(timeout)
+    while !condition(), Date() < end {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    }
+    return condition()
+}
+
+do {
+    let logURL = FileManager.default.temporaryDirectory.appendingPathComponent("LockAnywayTest-\(UUID().uuidString).log")
+    let settings = AppSettings(defaults: makeDefaults())
+    let idle = FakeIdle()
+    let session = FakeSession()
+    let lock = FakeLock(session: session)
+    let monitor = IdleMonitor(
+        settings: settings,
+        idleReader: idle,
+        lockService: lock,
+        overlay: CountdownOverlayController(),
+        logger: IdleLockLogger(logURL: logURL),
+        sessionLockReader: session
+    )
+    idle.idle = 10_000
+    monitor.pause(for: 3_600)
+    monitor.start()
+    _ = runMainLoop(until: { false }, timeout: 0.6)
+    var isPaused = false
+    if case .paused = monitor.state {
+        isPaused = true
+    }
+    tests.expect(isPaused && lock.requests == 0, "an hour's pause holds even when the Mac has been idle far past the delay")
+
+    monitor.resume()
+    tests.expect(runMainLoop(until: { monitor.state == .locked }), "after resuming, a Mac idle past the delay locks and the lock is confirmed")
+    idle.idle = 0
+    session.state = .unlocked
+    tests.expect(runMainLoop(until: { monitor.state == .active }), "unlocking rearms monitoring")
+    tests.expect(
+        lock.requests == 1 && settings.quickUnlocksToday() == ["no activity": 1],
+        "an automatic lock undone within seconds counts as locked while you were here"
+    )
+
+    monitor.lockNow()
+    tests.expect(runMainLoop(until: { monitor.state == .locked }), "Lock Now locks and is confirmed")
+    session.state = .unlocked
+    tests.expect(
+        runMainLoop(until: { monitor.state == .active }) && settings.quickUnlocksToday() == ["no activity": 1],
+        "undoing Lock Now is not counted, since you chose that lock"
+    )
+    monitor.stop()
+    try? FileManager.default.removeItem(at: logURL)
+}
+
+do {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let url = dir.appendingPathComponent("LockAnyway.log")
+    FileManager.default.createFile(atPath: url.path, contents: Data(count: Int(IdleLockLogger.maxBytes)))
+    let logger = IdleLockLogger(logURL: url)
+    logger.log("after the cap")
+    let deadline = Date().addingTimeInterval(2)
+    while Date() < deadline, !logger.readTail().contains("after the cap") {
+        usleep(20_000)
+    }
+    let backupSize = (try? FileManager.default.attributesOfItem(atPath: url.path + ".1")[.size] as? UInt64) ?? 0
+    tests.expect(
+        backupSize == IdleLockLogger.maxBytes && logger.readTail().hasSuffix("after the cap\n"),
+        "a full log moves to LockAnyway.log.1 and the next line starts a fresh log"
+    )
+    try? FileManager.default.removeItem(at: dir)
+}
+
+// Version 1.6.0 froze for good when IOBluetooth reported a connection on its own queue: the reader refreshed
+// right there, changed SwiftUI state off the main thread, and the two threads waited on each other. A connect
+// notification from any queue must now refresh on the main thread.
+MainActor.assumeIsolated {
+    let reader = PairedAccessoryReader(pairedDevices: { [] })
+    var refreshedOnMainThread: Bool?
+    reader.onChange = {
+        refreshedOnMainThread = Thread.isMainThread
+    }
+    DispatchQueue.global().async {
+        reader.connectionsChanged()
+    }
+    let deadline = Date().addingTimeInterval(2)
+    while refreshedOnMainThread == nil, Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
+    tests.expect(refreshedOnMainThread == true, "a Bluetooth connect notification from another queue refreshes paired devices on the main thread within 2 seconds")
+}
 
 if ProcessInfo.processInfo.environment["IDLELOCK_SELFTEST_BLUETOOTH"] == "1" {
+    MainActor.assumeIsolated {
     let reader = PairedAccessoryReader()
     reader.refresh()
     tests.expect(reader.hasRead, "paired accessory reader reads IOBluetooth")
@@ -1648,6 +1949,7 @@ if ProcessInfo.processInfo.environment["IDLELOCK_SELFTEST_BLUETOOTH"] == "1" {
     }
     print("Nearby: \(tracker.nearby.prefix(8).map { "\($0.displayName) [\($0.detail)]" }.joined(separator: ", "))")
     tracker.stop()
+    }
 }
 
 if tests.failures > 0 {

@@ -167,32 +167,7 @@ private struct BatteryCornerCardView: View {
         }
         .padding(.leading, 12)
         .frame(width: cardSize.width, height: cardSize.height)
-        .background(OverlayStyle.cardBackground)
-        .overlay(alignment: .leading) {
-            tint.frame(width: 5)
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(Color.black.opacity(0.20), lineWidth: 1)
-        )
-        .overlay(alignment: .topTrailing) {
-            Button {
-                onDismiss()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .bold))
-                    .foregroundStyle(Color.black.opacity(0.62))
-                    .frame(width: 22, height: 22)
-                    .background(Color.black.opacity(0.07))
-                    .clipShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .help("Dismiss")
-            .accessibilityLabel("Dismiss")
-            .padding(8)
-        }
-        .shadow(color: .black.opacity(0.30), radius: 12, x: 0, y: 6)
+        .cornerCard(tint: tint, onClose: onDismiss)
         .padding(padding)
     }
 }

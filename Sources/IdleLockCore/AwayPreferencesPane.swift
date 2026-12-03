@@ -453,14 +453,10 @@ private struct TrustedDeviceRowView: View {
                             .lineLimit(1)
                     }
                 }
-                if row.device.trackerType != nil {
-                    TimelineView(.periodic(from: .now, by: 1)) { context in
-                        statusLine(heard: away.lastReport(forDeviceID: row.device.id).map {
-                            ReportClock.heardText(lastHeard: $0, now: context.date)
-                        })
-                    }
-                } else {
-                    statusLine(heard: nil)
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    statusLine(heard: away.lastHeard(for: row.device).map {
+                        ReportClock.heardText(lastHeard: $0, now: context.date)
+                    })
                 }
             }
             .help(rowHelp)
@@ -470,9 +466,7 @@ private struct TrustedDeviceRowView: View {
                     away.openBluetoothSettings()
                 }
             }
-            if row.device.kind == .ble || row.device.kind == .tracker {
-                RangeButton(device: row.device, away: away)
-            }
+            RangeButton(device: row.device, away: away)
             Button("Remove") {
                 away.removeDevice(id: row.device.id)
             }
@@ -487,14 +481,9 @@ private struct TrustedDeviceRowView: View {
     }
 
     private var rowHelp: String {
-        switch row.device.trackerType {
-        case .smartTag:
-            return "Shows how long ago this tag last reported. SmartTags report rarely, so it counts as gone only after \(ReportClock.clock(TrackerType.smartTag.reportWindow)) without a report."
-        case .findMy:
-            return "Shows how long ago this tag last reported. It counts as gone after \(ReportClock.clock(TrackerType.findMy.reportWindow)) without a report."
-        case nil:
-            return ""
-        }
+        row.device.reportWindow.map {
+            "Shows how long ago this tag last reported. It counts as gone after \(ReportClock.clock($0)) without a report; change that from its range button."
+        } ?? ""
     }
 }
 

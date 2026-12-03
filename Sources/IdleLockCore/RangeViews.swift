@@ -1,3 +1,4 @@
+import Charts
 import SwiftUI
 
 /// The controls for a range edge: the exact value, a slider, 1 dB steps, presets, and the device's live signal
@@ -140,14 +141,31 @@ struct RangeEditor: View {
     let isTag: Bool
     let signal: () -> Int?
     let save: (Int) -> Void
+    /// How long the device may be missing before it counts as gone, and how to save a new choice.
+    let saveGoneAfter: (TimeInterval) -> Void
+    /// When the device was heard lately, for the chart of its silences.
+    let heard: () -> HeardHistory?
     @State private var draft: Double
+    @State private var goneAfter: TimeInterval?
 
-    init(name: String, isTag: Bool, threshold: Int, signal: @escaping () -> Int?, save: @escaping (Int) -> Void) {
+    init(
+        name: String,
+        isTag: Bool,
+        threshold: Int,
+        goneAfter: TimeInterval? = nil,
+        signal: @escaping () -> Int?,
+        save: @escaping (Int) -> Void,
+        saveGoneAfter: @escaping (TimeInterval) -> Void = { _ in },
+        heard: @escaping () -> HeardHistory? = { nil }
+    ) {
         self.name = name
         self.isTag = isTag
         self.signal = signal
         self.save = save
+        self.saveGoneAfter = saveGoneAfter
+        self.heard = heard
         _draft = State(initialValue: Double(threshold))
+        _goneAfter = State(initialValue: goneAfter)
     }
 
     init(device: TrustedDevice, away: AwayMonitor) {
@@ -155,8 +173,11 @@ struct RangeEditor: View {
             name: device.label.title,
             isTag: device.kind == .tracker,
             threshold: device.rangeThreshold,
+            goneAfter: device.goneAfter,
             signal: { away.currentSignal(forDeviceID: device.id) },
-            save: { away.setRangeThreshold($0, forDeviceID: device.id) }
+            save: { away.setRangeThreshold($0, forDeviceID: device.id) },
+            saveGoneAfter: { away.setGoneAfter($0, forDeviceID: device.id) },
+            heard: { away.heardHistory(forDeviceID: device.id) }
         )
     }
 
@@ -171,14 +192,154 @@ struct RangeEditor: View {
                 draft: $draft,
                 changed: commit
             )
+            if let goneAfter {
+                Divider()
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    if let history = heard() {
+                        HeardGapChart(name: name, isTag: isTag, history: history, goneAfter: goneAfter, now: context.date)
+                    }
+                }
+                if isTag {
+                    Picker("Counts as gone after", selection: Binding(get: { goneAfter }, set: { self.goneAfter = $0; saveGoneAfter($0) })) {
+                        ForEach(AwayDefaults.trackerGoneAfterChoices, id: \.self) { seconds in
+                            Text("\(ReportClock.clock(seconds)) without a report").tag(seconds)
+                        }
+                    }
+                } else {
+                    goneAfterControls(goneAfter)
+                }
+                Text(isTag
+                    ? "Longer means fewer false alarms when the tag is slow to report, but away mode can only start this long after you leave, so keep it well under your normal lock delay."
+                    : "Away mode starts this long after \(name) drops out of range or goes quiet. Dots above the red line would have started it, so set it just above the ones from times you were at this Mac.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .padding(16)
         .frame(width: 360)
-        .onDisappear(perform: commit)
+        .onDisappear {
+            commit()
+            if let goneAfter {
+                saveGoneAfter(goneAfter)
+            }
+        }
     }
 
     private func commit() {
         save(BLERange.clamped(Int(draft.rounded())))
+    }
+
+    /// A slider in 1-second steps, with arrows for single seconds. The chart's red line follows while dragging,
+    /// and the time is saved when the drag ends.
+    private func goneAfterControls(_ seconds: TimeInterval) -> some View {
+        let range = AwayDefaults.deviceGoneAfterRange
+        // A time saved before this range existed stays in effect until changed; the controls show its nearest end.
+        let shown = min(max(seconds, range.lowerBound), range.upperBound)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text("Counts as gone after")
+                Spacer()
+                Text(DurationFormatter.menuDelayLabel(seconds))
+                    .font(.title3.weight(.semibold).monospacedDigit())
+                Stepper(
+                    "Counts as gone after",
+                    value: Binding(get: { shown }, set: { goneAfter = $0; saveGoneAfter($0) }),
+                    in: range,
+                    step: 1
+                )
+                .labelsHidden()
+                .help("Change it 1 second at a time")
+            }
+            Slider(value: Binding(get: { shown }, set: { goneAfter = $0 }), in: range, step: 1) {
+                Text("Counts as gone after")
+            } minimumValueLabel: {
+                Text("\(Int(range.lowerBound)) s")
+            } maximumValueLabel: {
+                Text("\(Int(range.upperBound)) s")
+            } onEditingChanged: { editing in
+                if !editing, let goneAfter {
+                    saveGoneAfter(goneAfter)
+                }
+            }
+            .labelsHidden()
+            .font(.caption)
+        }
+    }
+}
+
+/// How long a device went unheard over the last half hour, one dot per silence, with a red line where a silence
+/// makes it count as gone. The dot at the right edge is the silence going on now.
+struct HeardGapChart: View {
+    let name: String
+    let isTag: Bool
+    let history: HeardHistory
+    let goneAfter: TimeInterval
+    let now: Date
+
+    var body: some View {
+        let gaps = history.gaps(now: now)
+        let limit = history.staleAfter + goneAfter
+        let longest = gaps.map(\.seconds).max() ?? 0
+        VStack(alignment: .leading, spacing: 6) {
+            Text(isTag ? "Time between reports, last 30 min" : "Time between broadcasts, last 30 min")
+                .font(.subheadline.weight(.semibold))
+            if gaps.count < 2 {
+                Text("Not heard enough yet. Keep this open, or check back after \(name) has been near this Mac for a few minutes.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Chart {
+                    ForEach(gaps) { gap in
+                        PointMark(x: .value("Heard again", gap.end), y: .value("Silence", gap.seconds))
+                            .foregroundStyle(gap.seconds > limit ? Color.red : Color.accentColor)
+                            .symbolSize(16)
+                    }
+                    RuleMark(y: .value("Counts as gone", limit))
+                        .foregroundStyle(Color.red)
+                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                }
+                .chartYScale(domain: 0 ... max(limit, longest) * 1.15)
+                .chartXAxis {
+                    AxisMarks(values: .automatic(desiredCount: 4)) { _ in
+                        AxisGridLine()
+                        AxisValueLabel(format: .dateTime.hour().minute())
+                    }
+                }
+                .chartYAxis {
+                    AxisMarks(position: .leading) { value in
+                        AxisGridLine()
+                        AxisValueLabel {
+                            if let seconds = value.as(Double.self) {
+                                Text("\(Int(seconds)) s")
+                            }
+                        }
+                    }
+                }
+                .frame(height: 110)
+                Text(summary(gaps: gaps, limit: limit, longest: longest))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func summary(gaps: [HeardGap], limit: TimeInterval, longest: TimeInterval) -> String {
+        // The last silence is still going on, so it doesn't count toward the usual pace or the red dots.
+        let finished = gaps.dropLast().map(\.seconds).sorted()
+        let usual = finished[finished.count / 2]
+        let gone = finished.filter { $0 > limit }.count
+        var text = "Usually heard every \(Self.seconds(usual)). Longest silence: \(Self.seconds(longest)). Red dots counted as gone: \(gone)."
+        if history.staleAfter > 0 {
+            text += " The red line is at \(Self.seconds(limit)) because a sighting still counts for \(Self.seconds(history.staleAfter)) before the \(DurationFormatter.menuDelayLabel(goneAfter)) wait starts."
+        }
+        return text
+    }
+
+    private static func seconds(_ value: TimeInterval) -> String {
+        value < 10 ? String(format: "%.1f s", value) : "\(Int(value.rounded())) s"
     }
 }
 

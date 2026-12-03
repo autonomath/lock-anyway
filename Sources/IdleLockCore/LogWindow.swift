@@ -1,15 +1,15 @@
 import AppKit
 import SwiftUI
 
-public final class LogWindowController {
+final class LogWindowController {
     private let logger: IdleLockLogger
     private var window: NSWindow?
 
-    public init(logger: IdleLockLogger) {
+    init(logger: IdleLockLogger) {
         self.logger = logger
     }
 
-    public func show() {
+    func show() {
         if window == nil {
             let hosting = NSHostingController(rootView: LogWindowView(logger: logger))
             let created = NSWindow(contentViewController: hosting)

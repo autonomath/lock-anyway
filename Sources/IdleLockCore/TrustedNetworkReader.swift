@@ -79,26 +79,25 @@ public enum GatewayFingerprintReader {
     }
 }
 
-public final class TrustedNetworkReader {
-    public var onChange: (() -> Void)?
-    public private(set) var gateways: [GatewayObservation] = []
-    public private(set) var hasRead = false
+@MainActor
+final class TrustedNetworkReader {
+    var onChange: (() -> Void)?
+    private(set) var gateways: [GatewayObservation] = []
+    private(set) var hasRead = false
 
     private var store: SCDynamicStore?
     private var runLoopSource: CFRunLoopSource?
     private var timer: Timer?
 
-    public init() {}
+    init() {}
 
     deinit {
-        stop()
+        MainActor.assumeIsolated {
+            stop()
+        }
     }
 
-    public var isRunning: Bool {
-        store != nil
-    }
-
-    public func start() {
+    func start() {
         guard store == nil else {
             return
         }
@@ -116,7 +115,9 @@ public final class TrustedNetworkReader {
             guard let info else {
                 return
             }
-            Unmanaged<TrustedNetworkReader>.fromOpaque(info).takeUnretainedValue().refresh()
+            MainActor.assumeIsolated {
+                Unmanaged<TrustedNetworkReader>.fromOpaque(info).takeUnretainedValue().refresh()
+            }
         }, &context) else {
             return
         }
@@ -133,14 +134,16 @@ public final class TrustedNetworkReader {
         self.store = store
 
         let timer = Timer(timeInterval: 10, repeats: true) { [weak self] _ in
-            self?.refresh()
+            MainActor.assumeIsolated {
+                self?.refresh()
+            }
         }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
         refresh()
     }
 
-    public func stop() {
+    func stop() {
         timer?.invalidate()
         timer = nil
         if let runLoopSource {
@@ -155,7 +158,7 @@ public final class TrustedNetworkReader {
         hasRead = false
     }
 
-    public func refresh() {
+    func refresh() {
         guard let store else {
             return
         }
@@ -169,13 +172,13 @@ public final class TrustedNetworkReader {
     }
 }
 
-public enum WiFiInfo {
-    public static func interfaceNames() -> Set<String> {
+enum WiFiInfo {
+    static func interfaceNames() -> Set<String> {
         Set(CWWiFiClient.shared().interfaceNames() ?? [])
     }
 
     /// macOS returns the network name only to apps allowed to use Location.
-    public static func ssid(onInterface name: String) -> String? {
+    static func ssid(onInterface name: String) -> String? {
         guard let ssid = CWWiFiClient.shared().interface(withName: name)?.ssid(), !ssid.isEmpty else {
             return nil
         }
@@ -184,7 +187,7 @@ public enum WiFiInfo {
 
     /// The joined Wi-Fi network and the others this Mac can hear, from the scan macOS already keeps. It never
     /// starts a scan or asks for Location, so names and router addresses stay hidden unless Location is allowed.
-    public static func sightings() -> [WiFiSighting] {
+    static func sightings() -> [WiFiSighting] {
         guard let interface = CWWiFiClient.shared().interface(), interface.powerOn() else {
             return []
         }
@@ -234,13 +237,13 @@ public enum WiFiInfo {
 }
 
 /// Asks for Location only so macOS reveals the Wi-Fi network name. It never requests a location.
-public final class LocationPermissionRequester: NSObject, CLLocationManagerDelegate {
-    public var onAuthorizationChange: ((Bool) -> Void)?
+final class LocationPermissionRequester: NSObject, CLLocationManagerDelegate {
+    var onAuthorizationChange: ((Bool) -> Void)?
 
     private var manager: CLLocationManager?
     private var pending: [(Bool) -> Void] = []
 
-    public func requestIfNeeded(timeout: TimeInterval, completion: @escaping (Bool) -> Void) {
+    func requestIfNeeded(timeout: TimeInterval, completion: @escaping (Bool) -> Void) {
         let manager = self.manager ?? CLLocationManager()
         self.manager = manager
         manager.delegate = self
@@ -259,7 +262,7 @@ public final class LocationPermissionRequester: NSObject, CLLocationManagerDeleg
         }
     }
 
-    public func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         let status = manager.authorizationStatus
         guard status != .notDetermined else {
             return
