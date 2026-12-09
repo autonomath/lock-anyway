@@ -33,7 +33,7 @@ scripts/package-app.sh
 Open this package in Finder:
 
 ```text
-dist/LockAnyway-1.7.0.pkg
+dist/LockAnyway-1.7.1.pkg
 ```
 
 The current package installs:

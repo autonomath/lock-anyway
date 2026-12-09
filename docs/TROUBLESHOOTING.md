@@ -97,7 +97,7 @@ If `/Applications/Lock Anyway.app` is root-owned or unwritable, build a package 
 
 ```sh
 scripts/package-app.sh
-open dist/LockAnyway-1.7.0.pkg
+open dist/LockAnyway-1.7.1.pkg
 ```
 
 Do not add an AppleScript `with administrator privileges` fallback to the reload script without an explicit reason.

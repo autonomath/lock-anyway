@@ -101,13 +101,13 @@ scripts/package-app.sh
 Output:
 
 ```text
-dist/LockAnyway-1.7.0.pkg
+dist/LockAnyway-1.7.1.pkg
 ```
 
 Check package signing:
 
 ```sh
-pkgutil --check-signature dist/LockAnyway-1.7.0.pkg
+pkgutil --check-signature dist/LockAnyway-1.7.1.pkg
 ```
 
 ## DMG

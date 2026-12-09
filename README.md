@@ -45,6 +45,7 @@ Quit the old **Idle Lock** menu-bar app and remove `Idle Lock.app` from Applicat
 - Opens the native macOS Lock Screen when the timer expires.
 - Locks sooner when you step away: trust your headphones, iPhone, Apple Watch, AirTag, SmartTag, or home network, and the delay drops to 30 seconds while they're gone.
 - Shows from the menu bar whether you count as here or away, the delay in effect right now, and whether each trusted device is nearby, with a switch for away mode.
+- Colors the menu bar icon by status: green while on or while you're here, orange while you're away, yellow when something needs a look, gray while paused, and red during a countdown.
 - Shows a signal radar of nearby devices, tags, and Wi-Fi networks. Each kind has its own color and slice, distance from the Mac is estimated from signal strength, and each trusted tag shows how long ago it last reported. Add or remove trusted devices right from it, and drag a device's ring to set its range. It opens from the menu bar menu and from the top of the Away tab.
 - Lets you set each trusted device's range as an exact signal strength, from the device's live reading or presets, when you add it or later.
 - Warns you before the battery runs out with alerts at 10%, 5%, and 2% that close when you plug in.

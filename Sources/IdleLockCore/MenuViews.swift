@@ -100,18 +100,35 @@ extension MenuStatus {
 }
 
 extension MenuStatus.Tone {
-    var color: Color {
+    /// The tone's color, shared by the menu header badge and the menu bar icon.
+    var nsColor: NSColor {
         switch self {
         case .on, .here:
-            return .green
+            return .systemGreen
         case .away:
-            return .orange
+            return .systemOrange
         case .attention:
-            return .yellow
+            return .systemYellow
         case .idle:
-            return Color(nsColor: .systemGray)
+            return .systemGray
         case .locking:
-            return .red
+            return .systemRed
+        }
+    }
+
+    var color: Color {
+        Color(nsColor: nsColor)
+    }
+
+    /// The icon's color in the menu bar. Yellow is hard to see on a light menu bar, so there it turns a darker
+    /// mustard that still reads as yellow next to the orange of away.
+    var menuBarColor: NSColor {
+        guard self == .attention else {
+            return nsColor
+        }
+        return NSColor(name: nil) { appearance in
+            let match = appearance.bestMatch(from: [.aqua, .darkAqua, .vibrantLight, .vibrantDark])
+            return match == .darkAqua || match == .vibrantDark ? .systemYellow : NSColor(srgbRed: 0.66, green: 0.53, blue: 0, alpha: 1)
         }
     }
 }

@@ -200,11 +200,14 @@ final class MenuController: NSObject, NSMenuDelegate {
             return
         }
         let state = model.state
-        button.imagePosition = .imageOnly
-        button.image = statusIcon(for: state)
-        button.image?.isTemplate = true
-        button.title = ""
         let status = MenuStatus.current(state: state, settings: settings, away: awayMonitor)
+        button.imagePosition = .imageOnly
+        // Drawn in the status color, like the badge at the top of the menu, so the icon shows the status at a glance.
+        let image = statusIcon(for: state)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(paletteColors: [status.tone.menuBarColor]))
+        image?.isTemplate = false
+        button.image = image
+        button.title = ""
         button.toolTip = "Lock Anyway: \(status.title). \(status.detail)."
     }
 
