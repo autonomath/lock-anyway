@@ -521,14 +521,20 @@ do {
     let phone = TrustedDevice(kind: .ble, id: "E3B2E4F3-0000-4000-8000-000000000001", name: "iPhone")
     let away = AwaySignalState.away(since: since)
 
+    let disconnected = DeviceSignal(device: airPods, state: away)
     tests.expect(
-        AwayPolicy.evaluate(devices: [DeviceSignal(device: airPods, state: away)], network: nil)
-            == AwayEvaluation(isAway: true, reasons: ["AirPods Pro disconnected"], symbol: airPods.symbol),
+        AwayPolicy.evaluate(devices: [disconnected], network: nil)
+            == AwayEvaluation(isAway: true, reasons: ["AirPods Pro disconnected"], symbol: airPods.symbol, triggeringDevice: disconnected),
         "one away accessory explains itself"
     )
     tests.expect(
         AwayPolicy.evaluate(devices: [DeviceSignal(device: phone, state: away)], network: nil).reasons == ["iPhone out of range"],
         "an away BLE device reads as out of range"
+    )
+    tests.expect(
+        AwayPolicy.evaluate(devices: [DeviceSignal(device: phone, state: away, reason: "iPhone not heard for 28 sec")], network: nil).reasons
+            == ["iPhone not heard for 28 sec"],
+        "a gone device's reading names why it is gone"
     )
     tests.expect(
         AwayPolicy.evaluate(devices: [DeviceSignal(device: airPods, state: away), DeviceSignal(device: phone, state: away)], network: nil).reasons
@@ -551,6 +557,10 @@ do {
         AwayPolicy.evaluate(devices: [DeviceSignal(device: phone, state: .present)], network: away)
             == AwayEvaluation(isAway: true, reasons: ["Not on a trusted Wi-Fi network"], symbol: "wifi.slash"),
         "leaving a trusted network turns on away mode even with a device present"
+    )
+    tests.expect(
+        AwayPolicy.evaluate(devices: [disconnected, DeviceSignal(device: phone, state: .present)], network: away).triggeringDevice == nil,
+        "a network-only alert has no device advice when the all-devices rule is unmet"
     )
     tests.expect(
         AwayPolicy.evaluate(devices: [DeviceSignal(device: airPods, state: away)], network: away).reasons
@@ -688,8 +698,10 @@ do {
 do {
     var nagGuard = AwayNagGuard()
     tests.expect(nagGuard.suspend(.unlocked(reason: "AirTag not nearby")), "unlocking while away pauses away mode")
-    tests.expect(!nagGuard.suspend(.paused(reason: "AirTag not nearby")), "a paused guard keeps its first cause")
+    tests.expect(!nagGuard.suspend(.canceledCountdowns), "a paused guard keeps its first cause")
     tests.expect(nagGuard.suspension == .unlocked(reason: "AirTag not nearby"), "the pause remembers why")
+    tests.expect(nagGuard.holds(idleSeconds: 59), "a pause after unlocking holds while the Mac is in use")
+    tests.expect(!nagGuard.holds(idleSeconds: 60), "a pause after unlocking lapses after a minute without keyboard or mouse use")
     nagGuard.signalBecamePresent()
     tests.expect(!nagGuard.isSuspended, "a returning device ends the pause after an unlock")
 
@@ -707,12 +719,17 @@ do {
         "the silences between sightings end with the one going on now"
     )
     userPause.suspend(.paused(reason: "SmartTag not nearby"))
+    tests.expect(userPause.holds(idleSeconds: 3_600), "Pause Away Mode holds however long the Mac sits idle")
     userPause.signalBecamePresent()
     tests.expect(userPause.isSuspended, "a flickering signal does not end Pause Away Mode")
     tests.expect(userPause.macLocked() && !userPause.isSuspended, "locking this Mac ends Pause Away Mode")
     var unlockPause = AwayNagGuard()
     unlockPause.suspend(.unlocked(reason: "SmartTag not nearby"))
     tests.expect(!unlockPause.macLocked() && unlockPause.isSuspended, "locking does not touch other pauses")
+    tests.expect(
+        unlockPause.suspend(.paused(reason: "SmartTag not nearby")) && unlockPause.holds(idleSeconds: 3_600),
+        "Pause Away Mode replaces a pause after unlocking"
+    )
 
     let tag = TrustedDevice(kind: .tracker, id: TrustedDevice.newTrackerID(), name: "AirTag", trackerType: .findMy)
     let missing = AwaySignalState.away(since: Date(timeIntervalSince1970: 0))
@@ -768,7 +785,7 @@ do {
     if case .show(let notice) = event(tagAway, notAway, suspension: unlocked) {
         tests.expect(
             notice.kind == .paused && notice.title == "AirTag not nearby"
-                && notice.detail == "You unlocked this Mac, so away mode is paused until it\u{2019}s back.",
+                && notice.detail == "You unlocked this Mac, so away mode is paused until it\u{2019}s back or the Mac sits idle for 1 min.",
             "unlocking while away explains the pause"
         )
     } else {
@@ -790,8 +807,84 @@ do {
     tests.expect(event(notAway, notAway, previousSuspension: unlocked, suspension: unlocked) == nil, "a pause that continues stays quiet")
     tests.expect(
         AwayNotice.paused(.unlocked(reason: AwayPolicy.networkReason), symbol: nil)?.detail
-            == "You unlocked this Mac, so away mode is paused until this Mac is back on a trusted network.",
+            == "You unlocked this Mac, so away mode is paused until this Mac is back on a trusted network or the Mac sits idle for 1 min.",
         "a network pause says what brings it back"
+    )
+}
+
+// Match the alert's adjustment to the missing device's reading.
+do {
+    var headset = TrustedDevice(kind: .accessory, id: "bc-93-07-41-7a-54", name: "T24", rangeThreshold: -78)
+    headset.goneAfterSeconds = 17
+    let offer = headset.waitLongerOffer
+    tests.expect(offer?.current == 17 && offer?.longer == 19 && offer?.buttonTitle == "+2 sec", "a device waiting 17 sec is offered 19")
+    headset.goneAfterSeconds = 59
+    tests.expect(headset.waitLongerOffer?.longer == 60, "the offer stops at the slider's 60 sec")
+    headset.goneAfterSeconds = 60
+    tests.expect(headset.waitLongerOffer == nil, "a device already waiting 60 sec gets no offer")
+    let tag = TrustedDevice(kind: .tracker, id: TrustedDevice.newTrackerID(), name: "SmartTag", trackerType: .smartTag)
+    tests.expect(tag.waitLongerOffer == nil, "a tag, which waits in report windows, gets no offer")
+
+    let away = AwayState(isAway: true, reason: "T24 not heard", symbol: "headphones")
+    let gone = AwaySignalState.away(since: Date())
+    func advice(for device: TrustedDevice, absence: DeviceSignal.Absence?) -> AwayNotice.DeviceAdvice {
+        AwayNotice.DeviceAdvice(signal: DeviceSignal(device: device, state: gone, absence: absence))
+    }
+    func event(_ previous: AwayState, deviceAdvice: AwayNotice.DeviceAdvice, previousAdvice: AwayNotice.DeviceAdvice? = nil) -> AwayNoticeEvent? {
+        AwayNotice.event(
+            previousAway: previous,
+            currentAway: away,
+            previousSuspension: nil,
+            currentSuspension: nil,
+            missingSymbol: "headphones",
+            returned: nil,
+            awayDelay: 15,
+            normalDelay: 600,
+            deviceAdvice: deviceAdvice,
+            previousDeviceAdvice: previousAdvice
+        )
+    }
+    headset.goneAfterSeconds = 17
+    let unheard = advice(for: headset, absence: .unheard)
+    if case .show(let notice) = event(.notAway, deviceAdvice: unheard) {
+        tests.expect(
+            notice.deviceAdvice == unheard && unheard.waitLonger == offer
+                && notice.detail == "This Mac locks after 15 sec of inactivity. T24 has a 17 sec wait before it counts as gone.",
+            "an unheard device's alert offers a longer wait and links to the device"
+        )
+    } else {
+        tests.expect(false, "an unheard device gets an alert")
+    }
+    headset.goneAfterSeconds = 19
+    let longer = advice(for: headset, absence: .unheard)
+    if case .update(let notice) = event(away, deviceAdvice: longer, previousAdvice: unheard) {
+        tests.expect(notice.deviceAdvice == longer, "a device still gone after a longer wait updates the card's offer")
+    } else {
+        tests.expect(false, "a device still gone after a longer wait updates the card's offer")
+    }
+    tests.expect(event(away, deviceAdvice: unheard, previousAdvice: unheard) == nil, "an unchanged offer leaves the card alone")
+
+    let weak = advice(for: headset, absence: .weakSignal(-80))
+    tests.expect(
+        weak.waitLonger == nil && weak.weakSignal?.returnThreshold == -73 && weak.weakSignal?.suggestedThreshold == -85,
+        "a heard but weak device gets a range adjustment that clears the return margin"
+    )
+    if case .update(let notice) = event(away, deviceAdvice: weak, previousAdvice: unheard) {
+        tests.expect(
+            notice.deviceAdvice == weak && notice.detail.contains("Heard at −80 dBm. Nearby again at −73 dBm."),
+            "the open card switches from wait advice to the precise signal reading"
+        )
+    } else {
+        tests.expect(false, "the open card follows a change of advice")
+    }
+    let tooWeak = advice(for: headset, absence: .weakSignal(-96))
+    tests.expect(
+        tooWeak.weakSignal?.suggestedThreshold == nil && tooWeak.waitLonger == nil && tooWeak.deviceID == headset.id,
+        "a signal below the supported return range still links to the device charts"
+    )
+    tests.expect(
+        advice(for: headset, absence: nil).waitLonger == nil,
+        "an unpaired device or unavailable reading does not suggest a longer wait"
     )
 }
 
@@ -917,7 +1010,7 @@ do {
     let paused = AwayStatusLine(status: status, normalDelay: 420, awayDelay: 30)
     tests.expect(
         paused.title == "Paused because you unlocked this Mac"
-            && paused.detail == "AirTag not nearby. It resumes when a trusted device or network is back.",
+            && paused.detail == "AirTag not nearby. It resumes when a trusted device or network is back or the Mac sits idle for 1 min.",
         "the status explains a pause after an unlock"
     )
 }
@@ -1822,6 +1915,11 @@ final class FakeSession: SessionLockStateReading {
     func currentState() -> SessionLockState { state }
 }
 
+final class FakeCover: ComputerUseCoverReading {
+    var covering = false
+    func isCovering() -> Bool { covering }
+}
+
 /// Locks by flipping the fake session, the way macOS reports a lock.
 final class FakeLock: LockControlling {
     let session: FakeSession
@@ -1855,7 +1953,8 @@ do {
         lockService: lock,
         overlay: CountdownOverlayController(),
         logger: IdleLockLogger(logURL: logURL),
-        sessionLockReader: session
+        sessionLockReader: session,
+        computerUseCover: FakeCover()
     )
     idle.idle = 10_000
     monitor.pause(for: 3_600)
@@ -1883,6 +1982,45 @@ do {
     tests.expect(
         runMainLoop(until: { monitor.state == .active }) && settings.quickUnlocksToday() == ["no activity": 1],
         "undoing Lock Now is not counted, since you chose that lock"
+    )
+    monitor.stop()
+    try? FileManager.default.removeItem(at: logURL)
+}
+
+// Codex Computer Use works on a locked Mac by unlocking it behind a full-screen cover, and unlocks it again
+// within two seconds of any lock. On December 3, 2026 that turned into a lock every minute or two, each undone
+// at once and each counted as you coming back.
+do {
+    let logURL = FileManager.default.temporaryDirectory.appendingPathComponent("LockAnywayTest-\(UUID().uuidString).log")
+    let settings = AppSettings(defaults: makeDefaults())
+    let idle = FakeIdle()
+    let session = FakeSession()
+    let lock = FakeLock(session: session)
+    let cover = FakeCover()
+    let monitor = IdleMonitor(
+        settings: settings,
+        idleReader: idle,
+        lockService: lock,
+        overlay: CountdownOverlayController(),
+        logger: IdleLockLogger(logURL: logURL),
+        sessionLockReader: session,
+        computerUseCover: cover
+    )
+    idle.idle = 10_000
+    cover.covering = true
+    monitor.start()
+    tests.expect(
+        runMainLoop(until: { monitor.state == .computerUse }) && lock.requests == 0,
+        "while Codex's cover is up, a Mac idle far past the delay waits instead of locking"
+    )
+    cover.covering = false
+    tests.expect(runMainLoop(until: { monitor.state == .locked }) && lock.requests == 1, "once the cover is gone, the idle Mac locks")
+    cover.covering = true
+    idle.idle = 0
+    session.state = .unlocked
+    tests.expect(
+        runMainLoop(until: { monitor.state == .active }) && settings.quickUnlocksToday().isEmpty,
+        "Codex unlocking behind its cover right after an automatic lock is not counted as you coming back"
     )
     monitor.stop()
     try? FileManager.default.removeItem(at: logURL)

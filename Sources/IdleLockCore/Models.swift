@@ -16,6 +16,8 @@ public enum IdleLockRunState: Equatable {
     case locking
     case locked
     case disabled(String)
+    /// Codex Computer Use unlocked this Mac behind its cover, so locking waits until it is done.
+    case computerUse
 
     public var displayName: String {
         switch self {
@@ -31,6 +33,8 @@ public enum IdleLockRunState: Equatable {
             return "Locked"
         case .disabled:
             return "Disabled"
+        case .computerUse:
+            return "Codex is using this Mac"
         }
     }
 }

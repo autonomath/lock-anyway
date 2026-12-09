@@ -99,7 +99,7 @@ public struct AwayStatusLine: Equatable {
             detail = "Away mode has nothing to watch yet."
         } else if let suspension = status.suspension {
             tone = .attention
-            let resumes = "It resumes when a trusted device or network is back."
+            let resumes = "It resumes when a trusted device or network is back or \(AwaySuspension.idleLapse)."
             switch suspension {
             case .canceledCountdowns:
                 title = "Paused after 3 canceled countdowns"
@@ -140,6 +140,63 @@ public struct AwayNotice: Equatable {
     public var detail: String
     public var symbol: String
     public var isPreview = false
+    public var deviceAdvice: DeviceAdvice?
+
+    public struct DeviceAdvice: Equatable {
+        public struct WeakSignal: Equatable {
+            public let rssi: Int
+            public let returnThreshold: Int
+            public let suggestedThreshold: Int?
+        }
+
+        public let deviceID: String
+        public let weakSignal: WeakSignal?
+        public let waitLonger: WaitLonger?
+
+        public init(signal: DeviceSignal) {
+            let device = signal.device
+            deviceID = device.id
+            switch signal.absence {
+            case .weakSignal(let rssi):
+                // Include the return margin so this reading would count as nearby at the suggested edge.
+                let proposed = rssi - AwayDefaults.rangeHysteresis
+                weakSignal = WeakSignal(
+                    rssi: rssi,
+                    returnThreshold: device.rangeThreshold + AwayDefaults.rangeHysteresis,
+                    suggestedThreshold: BLERange.thresholdLimits.contains(proposed) && proposed < device.rangeThreshold
+                        ? proposed : nil
+                )
+                waitLonger = nil
+            case .unheard:
+                weakSignal = nil
+                waitLonger = device.waitLongerOffer
+            case nil:
+                weakSignal = nil
+                waitLonger = nil
+            }
+        }
+    }
+
+    /// Gives the missing device more time before it counts as gone.
+    public struct WaitLonger: Equatable {
+        public var deviceID: String
+        public var name: String
+        /// The device's "counts as gone after" time now, and after the button.
+        public var current: TimeInterval
+        public var longer: TimeInterval
+
+        public init(deviceID: String, name: String, current: TimeInterval, longer: TimeInterval) {
+            self.deviceID = deviceID
+            self.name = name
+            self.current = current
+            self.longer = longer
+        }
+
+        /// "+2 sec"
+        public var buttonTitle: String {
+            "+\(DurationFormatter.menuDelayLabel(longer - current))"
+        }
+    }
 
     public init(kind: Kind, title: String, detail: String, symbol: String, isPreview: Bool = false) {
         self.kind = kind
@@ -151,14 +208,21 @@ public struct AwayNotice: Equatable {
 
     static let defaultSymbol = "figure.walk.departure"
 
-    /// "AirTag not nearby. This Mac locks after 15 sec of inactivity."
-    public static func away(reason: String, symbol: String?, awayDelay: TimeInterval) -> AwayNotice {
-        AwayNotice(
+    public static func away(reason: String, symbol: String?, awayDelay: TimeInterval, deviceAdvice: DeviceAdvice? = nil) -> AwayNotice {
+        var detail = "This Mac locks after \(DurationFormatter.menuDelayLabel(awayDelay)) of inactivity."
+        if let signal = deviceAdvice?.weakSignal {
+            detail += " Heard at \(SignalFormatter.dBm(signal.rssi)). Nearby again at \(SignalFormatter.dBm(signal.returnThreshold))."
+        } else if let waitLonger = deviceAdvice?.waitLonger {
+            detail += " \(waitLonger.name) has a \(DurationFormatter.menuDelayLabel(waitLonger.current)) wait before it counts as gone."
+        }
+        var notice = AwayNotice(
             kind: .away,
             title: reason,
-            detail: "This Mac locks after \(DurationFormatter.menuDelayLabel(awayDelay)) of inactivity.",
+            detail: detail,
             symbol: symbol ?? defaultSymbol
         )
+        notice.deviceAdvice = deviceAdvice
+        return notice
     }
 
     /// Explains why away mode stopped shortening the delay. Returns nil when the user paused it, since they already know.
@@ -168,14 +232,14 @@ public struct AwayNotice: Equatable {
             return AwayNotice(
                 kind: .paused,
                 title: "Away mode paused",
-                detail: "You canceled 3 away countdowns. It resumes when a trusted device or network is back.",
+                detail: "You canceled 3 away countdowns. It resumes when a trusted device or network is back or \(AwaySuspension.idleLapse).",
                 symbol: symbol ?? defaultSymbol
             )
         case .unlocked(let reason):
             return AwayNotice(
                 kind: .paused,
                 title: reason,
-                detail: "You unlocked this Mac, so away mode is paused \(returnPhrase(for: reason)).",
+                detail: "You unlocked this Mac, so away mode is paused \(returnPhrase(for: reason)) or \(AwaySuspension.idleLapse).",
                 symbol: symbol ?? defaultSymbol
             )
         case .paused:
@@ -213,17 +277,19 @@ public struct AwayNotice: Equatable {
         missingSymbol: String?,
         returned: AwayReturn?,
         awayDelay: TimeInterval,
-        normalDelay: TimeInterval
+        normalDelay: TimeInterval,
+        deviceAdvice: DeviceAdvice? = nil,
+        previousDeviceAdvice: DeviceAdvice? = nil
     ) -> AwayNoticeEvent? {
         if let currentSuspension, currentSuspension != previousSuspension {
             return paused(currentSuspension, symbol: missingSymbol).map(AwayNoticeEvent.show) ?? .hide
         }
         if currentAway.isAway, let reason = currentAway.reason {
-            let notice = away(reason: reason, symbol: currentAway.symbol, awayDelay: awayDelay)
+            let notice = away(reason: reason, symbol: currentAway.symbol, awayDelay: awayDelay, deviceAdvice: deviceAdvice)
             if !previousAway.isAway {
                 return .show(notice)
             }
-            return previousAway == currentAway ? nil : .update(notice)
+            return previousAway == currentAway && previousDeviceAdvice == deviceAdvice ? nil : .update(notice)
         }
         guard previousAway.isAway || (previousSuspension != nil && currentSuspension == nil) else {
             return nil

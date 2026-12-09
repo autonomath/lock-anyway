@@ -137,12 +137,22 @@ public enum NetworkPresence {
 }
 
 public struct DeviceSignal: Equatable {
+    public enum Absence: Equatable {
+        case unheard
+        case weakSignal(Int)
+    }
+
     public var device: TrustedDevice
     public var state: AwaySignalState
+    /// Why the device reads as missing, such as "T24 out of range". Nil uses the device's usual reason.
+    public var reason: String?
+    public var absence: Absence?
 
-    public init(device: TrustedDevice, state: AwaySignalState) {
+    public init(device: TrustedDevice, state: AwaySignalState, reason: String? = nil, absence: Absence? = nil) {
         self.device = device
         self.state = state
+        self.reason = reason
+        self.absence = absence
     }
 }
 
@@ -151,11 +161,14 @@ public struct AwayEvaluation: Equatable {
     public var reasons: [String]
     /// SF Symbol for the first reason: the missing device, several devices, or a network.
     public var symbol: String?
+    /// The device named in the alert, when the device rule is met by a single missing device.
+    public var triggeringDevice: DeviceSignal?
 
-    public init(isAway: Bool, reasons: [String], symbol: String? = nil) {
+    public init(isAway: Bool, reasons: [String], symbol: String? = nil, triggeringDevice: DeviceSignal? = nil) {
         self.isAway = isAway
         self.reasons = reasons
         self.symbol = symbol
+        self.triggeringDevice = triggeringDevice
     }
 }
 
@@ -179,15 +192,19 @@ public enum AwayPolicy {
         case .any:
             groupAway = !gone.isEmpty
         }
-        if groupAway {
-            reasons.append(gone.count == 1 ? gone[0].device.awayReason : multipleDevicesReason)
-            symbol = gone.count == 1 ? gone[0].device.symbol : multipleDevicesSymbol
+        let triggeringDevice = groupAway && gone.count == 1 ? gone.first : nil
+        if let triggeringDevice {
+            reasons.append(triggeringDevice.reason ?? triggeringDevice.device.awayReason)
+            symbol = triggeringDevice.device.symbol
+        } else if groupAway {
+            reasons.append(multipleDevicesReason)
+            symbol = multipleDevicesSymbol
         }
         if network?.isAway == true {
             reasons.append(networkReason)
             symbol = symbol ?? networkSymbol
         }
-        return AwayEvaluation(isAway: !reasons.isEmpty, reasons: reasons, symbol: symbol)
+        return AwayEvaluation(isAway: !reasons.isEmpty, reasons: reasons, symbol: symbol, triggeringDevice: triggeringDevice)
     }
 }
 
@@ -220,6 +237,9 @@ public enum AwaySuspension: Equatable {
     case unlocked(reason: String)
     /// The user chose Pause Away Mode. It holds until this Mac next locks, since a flickering signal would end it in minutes.
     case paused(reason: String)
+
+    /// "the Mac sits idle for 1 min", which lapses a pause Lock Anyway started on its own.
+    public static let idleLapse = "the Mac sits idle for \(DurationFormatter.menuDelayLabel(AwayDefaults.pauseLapsesAfterIdleSeconds))"
 }
 
 /// Stops away mode from nagging someone who is at the Mac while a trusted device reads as gone.
@@ -248,14 +268,31 @@ public struct AwayNagGuard: Equatable {
         return true
     }
 
-    /// Suspends away mode for another reason. Returns true when away mode was not already suspended.
+    /// Suspends away mode for another reason. Returns true when the suspension changed: away mode was not
+    /// suspended, or Pause Away Mode replaced a pause Lock Anyway started on its own.
     @discardableResult
     public mutating func suspend(_ cause: AwaySuspension) -> Bool {
-        guard !isSuspended else {
+        switch (suspension, cause) {
+        case (nil, _), (.unlocked?, .paused), (.canceledCountdowns?, .paused):
+            suspension = cause
+            return true
+        default:
             return false
         }
-        suspension = cause
-        return true
+    }
+
+    /// Whether the suspension applies at this keyboard and mouse idle time. Pause Away Mode always does. A pause
+    /// Lock Anyway started on its own assumes you are at the Mac, so it lapses once the Mac sits idle and applies
+    /// again when you use it.
+    public func holds(idleSeconds: TimeInterval?) -> Bool {
+        switch suspension {
+        case nil:
+            return false
+        case .paused:
+            return true
+        case .unlocked, .canceledCountdowns:
+            return (idleSeconds ?? 0) < AwayDefaults.pauseLapsesAfterIdleSeconds
+        }
     }
 
     /// A signal came back, so the readings are trustworthy again. A user pause keeps going until the next lock.

@@ -29,6 +29,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var preferencesWindow: PreferencesWindowController?
     private var logWindow: LogWindowController?
     private var radarWindow: RadarWindowController?
+    private var deviceRangeWindow: DeviceRangeWindowController?
     private let awayNotice = AwayNoticeController()
 
     override init() {
@@ -65,6 +66,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
         logWindow = LogWindowController(logger: logger)
         radarWindow = RadarWindowController(awayMonitor: awayMonitor)
+        deviceRangeWindow = DeviceRangeWindowController(away: awayMonitor)
         preferencesWindow = PreferencesWindowController(
             settings: settings,
             monitor: monitor,
@@ -84,6 +86,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             awayMonitor: awayMonitor,
             showPreferences: { [weak self] section in self?.preferencesWindow?.show(section: section) },
             showRadar: { [weak self] in self?.radarWindow?.show() },
+            showDeviceDetails: { [weak self] id in self?.deviceRangeWindow?.show(deviceID: id) },
             showLog: { [weak self] in self?.logWindow?.show() }
         )
 
@@ -108,6 +111,19 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         awayNotice.onPause = { [weak self] in
             self?.awayMonitor.pauseUntilLocked()
             self?.monitor.refreshSoon()
+        }
+        awayNotice.onWaitLonger = { [weak self] offer in
+            guard let self, awayMonitor.waitLonger(offer) else {
+                return false
+            }
+            monitor.refreshSoon()
+            return true
+        }
+        awayNotice.onLowerSensitivity = { [weak self] id, threshold in
+            self?.awayMonitor.lowerSensitivity(forDeviceID: id, to: threshold) ?? false
+        }
+        awayNotice.onShowDeviceDetails = { [weak self] id, showSignal in
+            self?.deviceRangeWindow?.show(deviceID: id, showSignal: showSignal)
         }
 
         if settings.startAtLogin {

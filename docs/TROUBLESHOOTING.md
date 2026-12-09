@@ -63,6 +63,12 @@ The app intentionally does not use `pmset displaysleepnow` as an automatic fallb
 
 After requesting a lock, the app waits for macOS to confirm that this Mac's local session is locked. If confirmation fails, automatic retries stop until local keyboard or mouse activity is detected. This prevents a focused remote-desktop window from receiving the lock shortcut repeatedly.
 
+## The Mac Does Not Lock While Codex Is Using It
+
+Codex Computer Use can work on a locked Mac. It unlocks the session behind a full-screen cover, and while that cover is up it unlocks again within two seconds of any lock. Locking then only starts a loop, so Lock Anyway waits: the menu shows **Codex is using this Mac**, and the log says `Codex is using this Mac behind its lock screen cover`. Once the cover is gone, the log says `automatic locking resumed` and the normal delay applies.
+
+An unlock made behind the cover is not counted as you coming back, so it doesn't add to the quick unlock count or pause away mode.
+
 ## Start At Login Is Not Working
 
 Check the LaunchAgent:
@@ -91,7 +97,7 @@ If `/Applications/Lock Anyway.app` is root-owned or unwritable, build a package 
 
 ```sh
 scripts/package-app.sh
-open dist/LockAnyway-1.6.1.pkg
+open dist/LockAnyway-1.7.0.pkg
 ```
 
 Do not add an AppleScript `with administrator privileges` fallback to the reload script without an explicit reason.
@@ -119,10 +125,13 @@ If it locks while you are at the Mac:
 - Raise the away delay in Preferences → Away.
 - Lower the range edge of an iPhone or Apple Watch, for example to Far (-80 dBm), in Preferences → Away or by dragging its ring in the signal radar.
 - If you chose Desk or a strong custom edge, lower it a few dB. Your body between the device and the Mac can weaken its signal that much.
+- If the card says a nearby device is **out of range**, use its **Lower to** button to accept the suggested signal threshold. The card shows what the Mac heard and the signal it needs to count the device as nearby again.
+- If the device went quiet, **+2 sec** gives it two more seconds to be heard. The new wait appears briefly on the card.
+- Click **Device Details…** on the card, or click the device in the menu bar's Away Mode section, to open its signal history and range settings.
 
 When a trusted device or network goes missing, a card in the top-right corner names it, and the away countdown leads with the same reason. Click Pause Away Mode on either one to use the normal delay until the device or network is back.
 
-Lock Anyway also pauses away mode on its own, and says so in the card, when you unlock the Mac while a trusted device still reads as missing, or after three away countdowns are canceled within 10 minutes. Away mode resumes when a trusted device or network comes back.
+Lock Anyway also pauses away mode on its own, and says so in the card, when you unlock the Mac while a trusted device still reads as missing, or after three away countdowns are canceled within 10 minutes. Away mode resumes when a trusted device or network comes back. It also resumes once the Mac sits idle for 1 minute, so walking away still locks the Mac, and using the Mac pauses it again.
 
 ## iPhone Shows Out Of Range At The Desk
 

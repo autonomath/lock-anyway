@@ -11,6 +11,7 @@ struct RangeControls: View {
     @Binding var draft: Double
     /// Called when a change is finished: a slider drag ends, a step, a preset, or Set Edge Here.
     let changed: () -> Void
+    var showsGuidance = true
 
     private var threshold: Int {
         BLERange.clamped(Int(draft.rounded()))
@@ -21,7 +22,7 @@ struct RangeControls: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: showsGuidance ? 12 : 8) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(SignalFormatter.dBm(threshold))
                     .font(.title2.weight(.semibold).monospacedDigit())
@@ -77,11 +78,23 @@ struct RangeControls: View {
                 liveSignal(signal())
             }
 
-            Text("Each device transmits at its own strength, so choose the edge by signal rather than distance. Once out of range, \(name) counts as nearby again at \(SignalFormatter.dBm(min(threshold + AwayDefaults.rangeHysteresis, BLERange.thresholdLimits.upperBound))).")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            if showsGuidance {
+                guidance
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
+    }
+
+    var guidance: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(isTag
+                ? "Hold \(name) at the edge of the range you want. Wait for a couple of reports, then click Set Edge Here."
+                : "Hold \(name) at the edge of the range you want. Wait a few seconds, then click Set Edge Here.")
+            let returnThreshold = min(threshold + AwayDefaults.rangeHysteresis, BLERange.thresholdLimits.upperBound)
+            Text("Signal strength varies by device. Once out of range, \(name) counts as nearby again at \(SignalFormatter.dBm(returnThreshold)).")
+        }
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private var stepperBinding: Binding<Int> {
@@ -125,17 +138,11 @@ struct RangeControls: View {
                 .help("Uses the current signal as the edge")
             }
             .font(.callout)
-            Text(isTag
-                ? "Hold \(name) where nearby should end, wait for a couple of reports, then click Set Edge Here."
-                : "Hold \(name) where nearby should end, wait a few seconds, then click Set Edge Here.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
 
-/// Changes a trusted device's range edge, saving each change as it is made. Used from the Away tab and the radar.
+/// Changes a trusted device's range edge and how long it may be missing, saving edits as they are made.
 struct RangeEditor: View {
     let name: String
     let isTag: Bool
@@ -145,8 +152,15 @@ struct RangeEditor: View {
     let saveGoneAfter: (TimeInterval) -> Void
     /// When the device was heard lately, for the chart of its silences.
     let heard: () -> HeardHistory?
+    private let savedThreshold: Int
+    private let savedGoneAfter: TimeInterval?
     @State private var draft: Double
     @State private var goneAfter: TimeInterval?
+    @State private var committedThreshold: Int
+    @State private var committedGoneAfter: TimeInterval?
+    /// Which chart shows: time between sightings, or signal strength.
+    @State private var showsSignal: Bool
+    @State private var showsInfo = false
 
     init(
         name: String,
@@ -156,7 +170,8 @@ struct RangeEditor: View {
         signal: @escaping () -> Int?,
         save: @escaping (Int) -> Void,
         saveGoneAfter: @escaping (TimeInterval) -> Void = { _ in },
-        heard: @escaping () -> HeardHistory? = { nil }
+        heard: @escaping () -> HeardHistory? = { nil },
+        showSignal: Bool = false
     ) {
         self.name = name
         self.isTag = isTag
@@ -164,11 +179,16 @@ struct RangeEditor: View {
         self.save = save
         self.saveGoneAfter = saveGoneAfter
         self.heard = heard
+        self.savedThreshold = BLERange.clamped(threshold)
+        self.savedGoneAfter = goneAfter
         _draft = State(initialValue: Double(threshold))
         _goneAfter = State(initialValue: goneAfter)
+        _committedThreshold = State(initialValue: BLERange.clamped(threshold))
+        _committedGoneAfter = State(initialValue: goneAfter)
+        _showsSignal = State(initialValue: showSignal)
     }
 
-    init(device: TrustedDevice, away: AwayMonitor) {
+    init(device: TrustedDevice, away: AwayMonitor, showSignal: Bool = false) {
         self.init(
             name: device.label.title,
             isTag: device.kind == .tracker,
@@ -177,30 +197,55 @@ struct RangeEditor: View {
             signal: { away.currentSignal(forDeviceID: device.id) },
             save: { away.setRangeThreshold($0, forDeviceID: device.id) },
             saveGoneAfter: { away.setGoneAfter($0, forDeviceID: device.id) },
-            heard: { away.heardHistory(forDeviceID: device.id) }
+            heard: { away.heardHistory(forDeviceID: device.id) },
+            showSignal: showSignal
         )
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("\(name) counts as nearby at")
-                .font(.headline)
-            RangeControls(
-                name: name,
-                isTag: isTag,
-                signal: signal,
-                draft: $draft,
-                changed: commit
-            )
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("\(name) counts as nearby at")
+                    .font(.headline)
+                    .lineLimit(1)
+                Spacer()
+                Button {
+                    showsInfo.toggle()
+                } label: {
+                    Image(systemName: "info.circle")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Range information")
+                .help("Range setup and chart details")
+                .popover(isPresented: $showsInfo, arrowEdge: .trailing) {
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        information(now: context.date)
+                    }
+                }
+            }
+            rangeControls
             if let goneAfter {
                 Divider()
                 TimelineView(.periodic(from: .now, by: 1)) { context in
                     if let history = heard() {
-                        HeardGapChart(name: name, isTag: isTag, history: history, goneAfter: goneAfter, now: context.date)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Picker("Chart", selection: $showsSignal) {
+                                Text(isTag ? "Report gaps" : "Broadcast gaps").tag(false)
+                                Text("Signal").tag(true)
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .frame(maxWidth: .infinity)
+                            if showsSignal {
+                                HeardSignalChart(history: history, edge: edge)
+                            } else {
+                                HeardGapChart(history: history, goneAfter: goneAfter, now: context.date)
+                            }
+                        }
                     }
                 }
                 if isTag {
-                    Picker("Counts as gone after", selection: Binding(get: { goneAfter }, set: { self.goneAfter = $0; saveGoneAfter($0) })) {
+                    Picker("Counts as gone after", selection: Binding(get: { goneAfter }, set: commitGoneAfter)) {
                         ForEach(AwayDefaults.trackerGoneAfterChoices, id: \.self) { seconds in
                             Text("\(ReportClock.clock(seconds)) without a report").tag(seconds)
                         }
@@ -208,26 +253,86 @@ struct RangeEditor: View {
                 } else {
                     goneAfterControls(goneAfter)
                 }
-                Text(isTag
-                    ? "Longer means fewer false alarms when the tag is slow to report, but away mode can only start this long after you leave, so keep it well under your normal lock delay."
-                    : "Away mode starts this long after \(name) drops out of range or goes quiet. Dots above the red line would have started it, so set it just above the ones from times you were at this Mac.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .padding(16)
         .frame(width: 360)
+        .onChange(of: savedThreshold) { threshold in
+            if draft == Double(committedThreshold) {
+                draft = Double(threshold)
+            }
+            committedThreshold = threshold
+        }
+        .onChange(of: savedGoneAfter) { seconds in
+            if goneAfter == committedGoneAfter {
+                goneAfter = seconds
+            }
+            committedGoneAfter = seconds
+        }
         .onDisappear {
+            // Flush any unfinished slider edit without resaving values from when the editor opened.
             commit()
             if let goneAfter {
-                saveGoneAfter(goneAfter)
+                commitGoneAfter(goneAfter)
             }
         }
     }
 
+    private var edge: Int {
+        BLERange.clamped(Int(draft.rounded()))
+    }
+
+    private var rangeControls: RangeControls {
+        RangeControls(name: name, isTag: isTag, signal: signal, draft: $draft, changed: commit, showsGuidance: false)
+    }
+
+    private func information(now: Date) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            rangeControls.guidance
+            if let goneAfter {
+                Divider()
+                Text(isTag
+                    ? "A longer wait gives a slow tag more time to report. Keep it well below your normal lock delay so Away Mode can start in time."
+                    : "\(name) also counts as gone after \(DurationFormatter.menuDelayLabel(goneAfter)) out of range.")
+                if let history = heard() {
+                    Text(showsSignal
+                        ? HeardSignalChart(history: history, edge: edge).summary
+                        : HeardGapChart(history: history, goneAfter: goneAfter, now: now).summary)
+                    Text(goneSummary(history.gone))
+                }
+            }
+        }
+        .font(.callout)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(14)
+        .frame(width: 300)
+    }
+
     private func commit() {
-        save(BLERange.clamped(Int(draft.rounded())))
+        let threshold = edge
+        guard threshold != committedThreshold else {
+            return
+        }
+        committedThreshold = threshold
+        save(threshold)
+    }
+
+    private func commitGoneAfter(_ seconds: TimeInterval) {
+        goneAfter = seconds
+        guard seconds != committedGoneAfter else {
+            return
+        }
+        committedGoneAfter = seconds
+        saveGoneAfter(seconds)
+    }
+
+    /// The last three times the device counted as gone, marked with vertical red lines.
+    private func goneSummary(_ gone: [HeardGone]) -> String {
+        guard !gone.isEmpty else {
+            return "\(name) hasn\u{2019}t counted as gone in the last 30 min."
+        }
+        let moments = gone.suffix(3).map { "\($0.at.formatted(date: .omitted, time: .shortened)) · \($0.reading)" }
+        return "Vertical red lines mark when the device counted as gone. " + moments.joined(separator: ". ") + "."
     }
 
     /// A slider in 1-second steps, with arrows for single seconds. The chart's red line follows while dragging,
@@ -244,7 +349,7 @@ struct RangeEditor: View {
                     .font(.title3.weight(.semibold).monospacedDigit())
                 Stepper(
                     "Counts as gone after",
-                    value: Binding(get: { shown }, set: { goneAfter = $0; saveGoneAfter($0) }),
+                    value: Binding(get: { shown }, set: commitGoneAfter),
                     in: range,
                     step: 1
                 )
@@ -259,7 +364,7 @@ struct RangeEditor: View {
                 Text("\(Int(range.upperBound)) s")
             } onEditingChanged: { editing in
                 if !editing, let goneAfter {
-                    saveGoneAfter(goneAfter)
+                    commitGoneAfter(goneAfter)
                 }
             }
             .labelsHidden()
@@ -271,24 +376,21 @@ struct RangeEditor: View {
 /// How long a device went unheard over the last half hour, one dot per silence, with a red line where a silence
 /// makes it count as gone. The dot at the right edge is the silence going on now.
 struct HeardGapChart: View {
-    let name: String
-    let isTag: Bool
     let history: HeardHistory
     let goneAfter: TimeInterval
     let now: Date
 
+    private var limit: TimeInterval { history.staleAfter + goneAfter }
+
     var body: some View {
         let gaps = history.gaps(now: now)
-        let limit = history.staleAfter + goneAfter
         let longest = gaps.map(\.seconds).max() ?? 0
-        VStack(alignment: .leading, spacing: 6) {
-            Text(isTag ? "Time between reports, last 30 min" : "Time between broadcasts, last 30 min")
-                .font(.subheadline.weight(.semibold))
+        Group {
             if gaps.count < 2 {
-                Text("Not heard enough yet. Keep this open, or check back after \(name) has been near this Mac for a few minutes.")
+                Text("Waiting for more sightings")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity)
             } else {
                 Chart {
                     ForEach(gaps) { gap in
@@ -296,9 +398,13 @@ struct HeardGapChart: View {
                             .foregroundStyle(gap.seconds > limit ? Color.red : Color.accentColor)
                             .symbolSize(16)
                     }
-                    RuleMark(y: .value("Counts as gone", limit))
+                    RuleMark(y: .value("Silence limit", limit))
                         .foregroundStyle(Color.red)
                         .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                    ForEach(history.gone) { moment in
+                        RuleMark(x: .value("Counted as gone", moment.at))
+                            .foregroundStyle(Color.red.opacity(0.6))
+                    }
                 }
                 .chartYScale(domain: 0 ... max(limit, longest) * 1.15)
                 .chartXAxis {
@@ -317,29 +423,97 @@ struct HeardGapChart: View {
                         }
                     }
                 }
-                .frame(height: 110)
-                Text(summary(gaps: gaps, limit: limit, longest: longest))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
         }
+        .frame(height: 110)
     }
 
-    private func summary(gaps: [HeardGap], limit: TimeInterval, longest: TimeInterval) -> String {
-        // The last silence is still going on, so it doesn't count toward the usual pace or the red dots.
+    var summary: String {
+        let gaps = history.gaps(now: now)
+        guard gaps.count >= 2 else {
+            return "Check the gaps chart after the device has been near this Mac for a few minutes."
+        }
+
+        // The last silence is still going on, so exclude it from the usual pace and the over-limit count.
         let finished = gaps.dropLast().map(\.seconds).sorted()
         let usual = finished[finished.count / 2]
-        let gone = finished.filter { $0 > limit }.count
-        var text = "Usually heard every \(Self.seconds(usual)). Longest silence: \(Self.seconds(longest)). Red dots counted as gone: \(gone)."
+        let longest = gaps.map(\.seconds).max() ?? 0
+        let overLimit = finished.filter { $0 > limit }.count
+        var text = "In the last 30 min, the device was usually heard every \(Self.seconds(usual)). The longest gap was \(Self.seconds(longest)). Gaps exceeded the dashed silence limit \(overLimit) times."
         if history.staleAfter > 0 {
-            text += " The red line is at \(Self.seconds(limit)) because a sighting still counts for \(Self.seconds(history.staleAfter)) before the \(DurationFormatter.menuDelayLabel(goneAfter)) wait starts."
+            text += " The dashed line is at \(Self.seconds(limit)) because a sighting still counts for \(Self.seconds(history.staleAfter)) before the \(DurationFormatter.menuDelayLabel(goneAfter)) wait starts."
         }
         return text
     }
 
     private static func seconds(_ value: TimeInterval) -> String {
         value < 10 ? String(format: "%.1f s", value) : "\(Int(value.rounded())) s"
+    }
+}
+
+/// The signal of each sighting over the last half hour against the range edge. Red dots are weaker than the edge,
+/// and red lines mark when the device counted as gone.
+struct HeardSignalChart: View {
+    let history: HeardHistory
+    let edge: Int
+
+    private var comeBack: Int { edge + AwayDefaults.rangeHysteresis }
+
+    var body: some View {
+        let values = history.signals.map(\.rssi)
+        Group {
+            if values.count < 2 {
+                Text("Waiting for signal readings")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity)
+            } else {
+                Chart {
+                    ForEach(history.signals) { sighting in
+                        PointMark(x: .value("Heard", sighting.at), y: .value("Signal", sighting.rssi))
+                            .foregroundStyle(sighting.rssi < edge ? Color.red : Color.accentColor)
+                            .symbolSize(16)
+                    }
+                    RuleMark(y: .value("Edge", edge))
+                        .foregroundStyle(Color.red)
+                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                    RuleMark(y: .value("Nearby again", comeBack))
+                        .foregroundStyle(Color.secondary)
+                        .lineStyle(StrokeStyle(lineWidth: 1, dash: [2, 3]))
+                    ForEach(history.gone) { moment in
+                        RuleMark(x: .value("Counted as gone", moment.at))
+                            .foregroundStyle(Color.red.opacity(0.6))
+                    }
+                }
+                .chartYScale(domain: (min(values.min() ?? edge, edge) - 5) ... (max(values.max() ?? comeBack, comeBack) + 5))
+                .chartXAxis {
+                    AxisMarks(values: .automatic(desiredCount: 4)) { _ in
+                        AxisGridLine()
+                        AxisValueLabel(format: .dateTime.hour().minute())
+                    }
+                }
+                .chartYAxis {
+                    AxisMarks(position: .leading) { value in
+                        AxisGridLine()
+                        AxisValueLabel {
+                            if let signal = value.as(Int.self) {
+                                Text("\(signal)")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .frame(height: 110)
+    }
+
+    var summary: String {
+        let values = history.signals.map(\.rssi)
+        guard values.count >= 2, let weakest = values.min(), let strongest = values.max() else {
+            return "A connected device or a tag that hasn’t reported can show no signal readings."
+        }
+
+        return "In the last 30 min, the signal ranged from \(SignalFormatter.dBm(weakest)) to \(SignalFormatter.dBm(strongest)). Red dots are readings below the \(SignalFormatter.dBm(edge)) edge. The gray line marks where the device counts as nearby again."
     }
 }
 

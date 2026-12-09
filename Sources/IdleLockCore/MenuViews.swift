@@ -150,6 +150,7 @@ struct AwayMenuSection: View {
     @ObservedObject var away: AwayMonitor
     let setEnabled: (Bool) -> Void
     let pauseAway: () -> Void
+    let showDeviceDetails: (String) -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -168,7 +169,9 @@ struct AwayMenuSection: View {
             if !away.deviceRows.isEmpty || !away.networkRows.isEmpty {
                 VStack(alignment: .leading, spacing: 7) {
                     ForEach(away.deviceRows) { row in
-                        AwayMenuDeviceRow(row: row, isWatching: settings.awayModeEnabled, away: away)
+                        AwayMenuDeviceRow(row: row, isWatching: settings.awayModeEnabled, away: away) {
+                            showDeviceDetails(row.id)
+                        }
                     }
                     ForEach(away.networkRows) { row in
                         AwayMenuNetworkRow(
@@ -207,11 +210,23 @@ private struct AwayMenuDeviceRow: View {
     let row: TrustedDeviceRow
     let isWatching: Bool
     let away: AwayMonitor
+    let showDetails: () -> Void
 
     var body: some View {
         // Ticks so a tag's "heard 12 s ago" counts up while the menu is open.
         TimelineView(.periodic(from: .now, by: 1)) { context in
-            AwayMenuRow(symbol: row.device.symbol, fill: fill, title: row.device.label.title, detail: detail(now: context.date))
+            Button(action: showDetails) {
+                HStack(spacing: 6) {
+                    AwayMenuRow(symbol: row.device.symbol, fill: fill, title: row.device.label.title, detail: detail(now: context.date))
+                    Image(systemName: "chart.xyaxis.line")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Open signal history and range settings for \(row.device.label.title)")
         }
     }
 

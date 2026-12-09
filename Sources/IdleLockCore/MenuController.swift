@@ -10,6 +10,7 @@ final class MenuController: NSObject, NSMenuDelegate {
     private let awayMonitor: AwayMonitor
     private let showPreferences: (PreferencesSection?) -> Void
     private let showRadar: () -> Void
+    private let showDeviceDetails: (String) -> Void
     private let showLog: () -> Void
     private let model = MenuModel()
     private let menu = NSMenu()
@@ -33,6 +34,7 @@ final class MenuController: NSObject, NSMenuDelegate {
         awayMonitor: AwayMonitor,
         showPreferences: @escaping (PreferencesSection?) -> Void,
         showRadar: @escaping () -> Void,
+        showDeviceDetails: @escaping (String) -> Void,
         showLog: @escaping () -> Void
     ) {
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -42,6 +44,7 @@ final class MenuController: NSObject, NSMenuDelegate {
         self.awayMonitor = awayMonitor
         self.showPreferences = showPreferences
         self.showRadar = showRadar
+        self.showDeviceDetails = showDeviceDetails
         self.showLog = showLog
         super.init()
         statusItem.length = NSStatusItem.squareLength
@@ -140,7 +143,8 @@ final class MenuController: NSObject, NSMenuDelegate {
             settings: settings,
             away: awayMonitor,
             setEnabled: { [weak self] enabled in self?.setAwayMode(enabled) },
-            pauseAway: { [weak self] in self?.pauseAwayMode() }
+            pauseAway: { [weak self] in self?.pauseAwayMode() },
+            showDeviceDetails: { [weak self] id in self?.openDeviceDetails(id) }
         ))
         sections = [header, away]
 
@@ -219,6 +223,8 @@ final class MenuController: NSObject, NSMenuDelegate {
             name = "lock.fill"
         case .disabled:
             name = "lock.trianglebadge.exclamationmark"
+        case .computerUse:
+            name = "cursorarrow.rays"
         }
 
         return NSImage(systemSymbolName: name, accessibilityDescription: state.displayName)
@@ -240,6 +246,8 @@ final class MenuController: NSObject, NSMenuDelegate {
             name = "lock.fill"
         case .disabled:
             name = "exclamationmark.triangle"
+        case .computerUse:
+            name = "pause.circle"
         }
         return NSImage(systemSymbolName: name, accessibilityDescription: state.displayName)
     }
@@ -437,6 +445,13 @@ final class MenuController: NSObject, NSMenuDelegate {
 
     @objc private func openRadar() {
         showRadar()
+    }
+
+    private func openDeviceDetails(_ id: String) {
+        menu.cancelTracking()
+        DispatchQueue.main.async { [weak self] in
+            self?.showDeviceDetails(id)
+        }
     }
 
     @objc private func openLog() {

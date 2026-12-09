@@ -16,6 +16,9 @@ final class AwayMonitor: ObservableObject, @preconcurrency AwayScheduleSource {
         var needsBluetoothAccess = false
         /// How long the signal may be missing before it counts as gone. Nil uses the device's own "counts as gone after" time.
         var grace: TimeInterval?
+        /// Why the device reads as missing. Nil uses the device's usual reason.
+        var awayReason: String?
+        var absence: DeviceSignal.Absence?
     }
 
     @Published private(set) var status = AwayStatus()
@@ -48,10 +51,14 @@ final class AwayMonitor: ObservableObject, @preconcurrency AwayScheduleSource {
     private var bleInRange: [String: Bool] = [:]
     /// When each trusted paired device's name broadcast was last heard, kept after the scanner forgets it.
     private var accessoryHeard: [String: Date] = [:]
-    /// When each trusted device was heard over the last half hour, at most once per check.
-    private var heardTimes: [String: [Date]] = [:]
+    /// When each trusted device was heard over the last half hour, at most once per check, with its signal and
+    /// when it counted as gone.
+    private var heardHistories: [String: HeardHistory] = [:]
+    private var noticeDeviceAdvice: AwayNotice.DeviceAdvice?
     private var networkTracker = PresenceTracker()
     private var nagGuard = AwayNagGuard()
+    /// True while a pause Lock Anyway started on its own has lapsed because the Mac sits idle.
+    private var pauseLapsed = false
     /// Set while the user's own Pause Away Mode choice is being applied, so a running countdown closes quietly.
     private var pendingClearCause: AwayClearCause?
     private var settleUntil: Date?
@@ -270,7 +277,9 @@ final class AwayMonitor: ObservableObject, @preconcurrency AwayScheduleSource {
         case .accessory, .tracker:
             staleAfter = 0
         }
-        return HeardHistory(times: heardTimes[id] ?? [], staleAfter: staleAfter)
+        var history = heardHistories[id] ?? HeardHistory(times: [], staleAfter: 0)
+        history.staleAfter = staleAfter
+        return history
     }
 
     /// Sets the signal strength, in dBm, below which a Bluetooth device or tag stops counting as nearby.
@@ -303,6 +312,26 @@ final class AwayMonitor: ObservableObject, @preconcurrency AwayScheduleSource {
         settings.setTrustedDevices(devices)
         logger.log("\(devices[index].name) counts as gone after \(ReportClock.clock(seconds))")
         devicesChanged()
+    }
+
+    /// Apply the wait shown on the card if it still matches the current reading.
+    func waitLonger(_ offer: AwayNotice.WaitLonger) -> Bool {
+        guard noticeDeviceAdvice?.waitLonger == offer else {
+            return false
+        }
+        setGoneAfter(offer.longer, forDeviceID: offer.deviceID)
+        return true
+    }
+
+    func lowerSensitivity(forDeviceID id: String, to threshold: Int) -> Bool {
+        guard noticeDeviceAdvice?.deviceID == id,
+              noticeDeviceAdvice?.weakSignal != nil,
+              let device = settings.trustedDevices.first(where: { $0.id == id }),
+              BLERange.thresholdLimits.contains(threshold), threshold < device.rangeThreshold else {
+            return false
+        }
+        setRangeThreshold(threshold, forDeviceID: id)
+        return true
     }
 
     /// Picks the router to trust and suggests a name. On Wi-Fi this asks for Location once, because macOS
@@ -538,7 +567,7 @@ final class AwayMonitor: ObservableObject, @preconcurrency AwayScheduleSource {
 
     func recordAwayCountdownCanceledByActivity() {
         if nagGuard.recordCanceledCountdown(at: Date()) {
-            logger.log("Away mode paused after 3 canceled countdowns in 10 minutes; the normal delay applies until a trusted device or network is back")
+            logger.log("Away mode paused after 3 canceled countdowns in 10 minutes; the normal delay applies until a trusted device or network is back or \(AwaySuspension.idleLapse)")
         }
         evaluate()
     }
@@ -548,7 +577,7 @@ final class AwayMonitor: ObservableObject, @preconcurrency AwayScheduleSource {
             return
         }
         if nagGuard.suspend(.unlocked(reason: reason)) {
-            logger.log("Unlocked while away (\(reason)); away mode paused until a trusted device or network is back")
+            logger.log("Unlocked while away (\(reason)); away mode paused until a trusted device or network is back or \(AwaySuspension.idleLapse)")
         }
         evaluate()
     }
@@ -865,9 +894,13 @@ final class AwayMonitor: ObservableObject, @preconcurrency AwayScheduleSource {
                 return Reading(observation: .unknown, text: "Searching\u{2026}")
             }
             guard let accessory = reader.accessory(address: device.id) else {
-                return Reading(observation: .missing, text: "Not paired")
+                return Reading(observation: .missing, text: "Not paired", awayReason: "\(device.label.title) not paired")
             }
             if accessory.isConnected {
+                // The wait after it disconnects counts from here, like the wait after a broadcast.
+                accessoryHeard[device.id] = Date()
+                // Connected means nearby, so after it disconnects its broadcasts only have to reach the edge.
+                bleInRange[device.id] = true
                 return Reading(observation: .present, text: "Connected")
             }
             // Not connected, so judge it by a broadcast carrying its name, like a device trusted by signal.
@@ -875,17 +908,33 @@ final class AwayMonitor: ObservableObject, @preconcurrency AwayScheduleSource {
             let inRange = BLEProximity.isInRange(
                 broadcast.map { .advertising(rssi: $0.rssi) } ?? .notSeen,
                 threshold: device.rangeThreshold,
-                wasInRange: bleInRange[device.id] ?? false
+                // Until it has been out of range, a broadcast only has to reach the edge.
+                wasInRange: bleInRange[device.id] ?? true
             )
             bleInRange[device.id] = inRange
             guard let broadcast else {
-                // Unheard for its whole "counts as gone after" time already, so no further wait.
-                return Reading(observation: .missing, text: "Not connected", grace: 0)
+                // Connected moments ago, so its "counts as gone after" time runs from the disconnect. Otherwise
+                // it has been unheard for that whole time already, so no further wait.
+                let justConnected = accessoryHeard[device.id].map { Date().timeIntervalSince($0) <= device.goneAfter } ?? false
+                return justConnected
+                    ? Reading(observation: .missing, text: "Not connected", absence: .unheard)
+                    : Reading(
+                        observation: .missing,
+                        text: "Not connected",
+                        grace: 0,
+                        awayReason: "\(device.label.title) not heard for \(DurationFormatter.menuDelayLabel(device.goneAfter))",
+                        absence: .unheard
+                    )
             }
             let strength = SignalFormatter.dBm(broadcast.rssi)
             return inRange
                 ? Reading(observation: .present, text: "Nearby \(strength), not connected")
-                : Reading(observation: .missing, text: "Out of range (\(strength)), not connected")
+                : Reading(
+                    observation: .missing,
+                    text: "Out of range (\(strength)), not connected",
+                    awayReason: "\(device.label.title) out of range",
+                    absence: .weakSignal(broadcast.rssi)
+                )
         case .ble:
             guard let status = tracker.status(forDeviceID: device.id) else {
                 return Reading(observation: .unknown, text: "Searching\u{2026}")
@@ -896,22 +945,40 @@ final class AwayMonitor: ObservableObject, @preconcurrency AwayScheduleSource {
                 wasInRange: bleInRange[device.id] ?? false
             )
             bleInRange[device.id] = inRange
-            let strength = status.sighting.rssi.map(SignalFormatter.dBm)
+            let rssi = status.sighting.rssi
+            let strength = rssi.map(SignalFormatter.dBm)
             if inRange {
                 return Reading(observation: .present, text: strength.map { "Nearby \($0)" } ?? "Nearby")
             }
-            if status.sighting == .notSeen, !status.hasBeenSeen {
-                return Reading(observation: .missing, text: "Searching\u{2026}")
+            if status.sighting == .notSeen {
+                return Reading(
+                    observation: .missing,
+                    text: status.hasBeenSeen ? "Not heard" : "Searching\u{2026}",
+                    awayReason: "\(device.label.title) not heard",
+                    absence: status.hasBeenSeen ? .unheard : nil
+                )
             }
-            return Reading(observation: .missing, text: strength.map { "Out of range (\($0))" } ?? "Out of range")
+            return Reading(
+                observation: .missing,
+                text: strength.map { "Out of range (\($0))" } ?? "Signal unavailable",
+                absence: rssi.map(DeviceSignal.Absence.weakSignal)
+            )
         case .tracker:
+            let status = tracker.trackerStatus(forDeviceID: device.id)
             let reading = TrackerPresence.reading(
-                status: tracker.trackerStatus(forDeviceID: device.id),
+                status: status,
                 threshold: device.rangeThreshold,
                 wasInRange: bleInRange[device.id] ?? false
             )
             bleInRange[device.id] = reading.inRange
-            return Reading(observation: reading.observation, text: reading.text, grace: reading.grace)
+            let weakSignal = reading.observation == .missing ? status?.sighting.rssi : nil
+            return Reading(
+                observation: reading.observation,
+                text: reading.text,
+                grace: reading.grace,
+                awayReason: weakSignal.map { _ in "\(device.label.title) out of range" },
+                absence: weakSignal.map(DeviceSignal.Absence.weakSignal)
+            )
         }
     }
 
@@ -927,14 +994,21 @@ final class AwayMonitor: ObservableObject, @preconcurrency AwayScheduleSource {
         var cameBack: AwayClearCause?
         var returned: AwayReturn?
         var deviceFacts: [AwayDeviceFact] = []
+        /// What each gone device read, for the log.
+        var goneDetails: [String] = []
 
         for device in devices {
             let reading = observe(device)
             let grace = reading.grace ?? device.goneAfter
-            if let heard = lastHeard(for: device), heard > (heardTimes[device.id]?.last ?? .distantPast) {
-                heardTimes[device.id, default: []].append(heard)
+            var history = heardHistories[device.id] ?? HeardHistory(times: [], staleAfter: 0)
+            // A connected paired device counts as heard too, so a connection doesn't chart as a silence.
+            let heard = device.kind == .accessory ? accessoryHeard[device.id] : lastHeard(for: device)
+            if let heard, heard > (history.times.last ?? .distantPast) {
+                history.times.append(heard)
+                if let rssi = radarSignal(for: device) {
+                    history.signals.append(HeardSignal(at: heard, rssi: rssi))
+                }
             }
-            heardTimes[device.id]?.removeAll { now.timeIntervalSince($0) > AwayDefaults.heardHistorySeconds }
             var presence: AwayDeviceState?
             if enabled {
                 var tracker = deviceTrackers[device.id] ?? PresenceTracker()
@@ -945,11 +1019,19 @@ final class AwayMonitor: ObservableObject, @preconcurrency AwayScheduleSource {
                     cameBack = cameBack ?? .device
                     returned = returned ?? AwayReturn(title: "\(device.label.title) is back", symbol: device.symbol)
                 }
-                signals.append(DeviceSignal(device: device, state: state))
+                if state.isAway, !previous.isAway {
+                    history.gone.append(HeardGone(at: now, reading: reading.text))
+                }
+                if case .away(let since) = state {
+                    goneDetails.append("\(device.label.title) read \(reading.text), missing for \(Int(now.timeIntervalSince(since))) s")
+                }
+                signals.append(DeviceSignal(device: device, state: state, reason: reading.awayReason, absence: reading.absence))
                 let fact = explained(state, grace: grace, now: now)
                 presence = fact
                 deviceFacts.append(AwayDeviceFact(name: device.label.title, state: fact))
             }
+            history.forget(before: now.addingTimeInterval(-AwayDefaults.heardHistorySeconds))
+            heardHistories[device.id] = history
             rows.append(TrustedDeviceRow(
                 device: device,
                 statusText: reading.text,
@@ -963,7 +1045,7 @@ final class AwayMonitor: ObservableObject, @preconcurrency AwayScheduleSource {
         let deviceIDs = Set(devices.map(\.id))
         deviceTrackers = enabled ? deviceTrackers.filter { deviceIDs.contains($0.key) } : [:]
         bleInRange = bleInRange.filter { deviceIDs.contains($0.key) }
-        heardTimes = heardTimes.filter { deviceIDs.contains($0.key) }
+        heardHistories = heardHistories.filter { deviceIDs.contains($0.key) }
 
         let gateways = networkReader?.gateways ?? []
         var networkState: AwaySignalState?
@@ -1012,18 +1094,31 @@ final class AwayMonitor: ObservableObject, @preconcurrency AwayScheduleSource {
         if newExplanation != explanation {
             explanation = newExplanation
         }
-        let isAway = enabled && evaluation.isAway && !nagGuard.isSuspended
+        // Only a pause Lock Anyway started on its own reads the idle time, since it lapses while the Mac sits idle.
+        let idle = nagGuard.isSuspended ? (try? idleReader.idleSeconds()) : nil
+        let pauseHolds = nagGuard.holds(idleSeconds: idle)
+        let lapsed = nagGuard.isSuspended && !pauseHolds
+        if lapsed != pauseLapsed {
+            pauseLapsed = lapsed
+            if lapsed {
+                logger.log("No keyboard or mouse use for \(DurationFormatter.menuDelayLabel(AwayDefaults.pauseLapsesAfterIdleSeconds)); away mode pause lapsed")
+            } else if nagGuard.isSuspended {
+                logger.log("Keyboard or mouse used; away mode paused again")
+            }
+        }
+        let isAway = enabled && evaluation.isAway && !pauseHolds
         let newAway = AwayState(
             isAway: isAway,
             reason: isAway ? evaluation.reasons.first : nil,
             symbol: isAway ? evaluation.symbol : nil
         )
+        let deviceAdvice = isAway ? evaluation.triggeringDevice.map(AwayNotice.DeviceAdvice.init(signal:)) : nil
 
         var newStatus = AwayStatus()
         newStatus.isEnabled = enabled
         newStatus.hasSignals = !devices.isEmpty || !networks.isEmpty
         newStatus.isAway = isAway
-        newStatus.suspension = enabled ? nagGuard.suspension : nil
+        newStatus.suspension = enabled && pauseHolds ? nagGuard.suspension : nil
         newStatus.reasons = isAway ? evaluation.reasons : []
 
         let newNetworkRows = networks.map { network in
@@ -1059,7 +1154,8 @@ final class AwayMonitor: ObservableObject, @preconcurrency AwayScheduleSource {
             currentAway = newAway
             if newAway.isAway {
                 let verb = previous.isAway ? "Away reason changed" : "Away mode on"
-                logger.log("\(verb): \(evaluation.reasons.joined(separator: "; ")); idle delay \(Int(settings.effectiveAwayDelaySeconds))s")
+                let details = goneDetails.isEmpty ? "" : " (\(goneDetails.joined(separator: "; ")))"
+                logger.log("\(verb): \(evaluation.reasons.joined(separator: "; "))\(details); idle delay \(Int(settings.effectiveAwayDelaySeconds))s")
             } else {
                 logger.log("Away mode off")
             }
@@ -1083,8 +1179,11 @@ final class AwayMonitor: ObservableObject, @preconcurrency AwayScheduleSource {
             missingSymbol: evaluation.symbol,
             returned: returned,
             awayDelay: settings.effectiveAwayDelaySeconds,
-            normalDelay: settings.lockDelaySeconds
+            normalDelay: settings.lockDelaySeconds,
+            deviceAdvice: deviceAdvice,
+            previousDeviceAdvice: noticeDeviceAdvice
         )
+        noticeDeviceAdvice = deviceAdvice
         if let noticeEvent {
             onNotice?(noticeEvent)
         }

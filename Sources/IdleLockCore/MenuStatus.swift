@@ -50,6 +50,11 @@ public struct MenuStatus: Equatable {
             symbol = "lock.fill"
             title = "Locked"
             detail = "This Mac is locked"
+        case .computerUse:
+            tone = .idle
+            symbol = "cursorarrow.rays"
+            title = "Codex is using this Mac"
+            detail = "Codex unlocked it behind a cover. Locking resumes when Codex is done"
         case .disabled(let reason):
             tone = .attention
             symbol = "exclamationmark.triangle.fill"
@@ -124,9 +129,9 @@ public enum AwayMenuCaption {
         case .paused?:
             return "Paused until this Mac next locks"
         case .unlocked?:
-            return "Paused because you unlocked this Mac. It resumes when a trusted device or network is back"
+            return "Paused because you unlocked this Mac. It resumes when a trusted device or network is back or \(AwaySuspension.idleLapse)"
         case .canceledCountdowns?:
-            return "Paused after 3 canceled countdowns. It resumes when a trusted device or network is back"
+            return "Paused after 3 canceled countdowns. It resumes when a trusted device or network is back or \(AwaySuspension.idleLapse)"
         case nil:
             return "Locks after \(away) of inactivity \(condition)"
         }

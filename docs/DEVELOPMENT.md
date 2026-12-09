@@ -101,13 +101,13 @@ scripts/package-app.sh
 Output:
 
 ```text
-dist/LockAnyway-1.6.1.pkg
+dist/LockAnyway-1.7.0.pkg
 ```
 
 Check package signing:
 
 ```sh
-pkgutil --check-signature dist/LockAnyway-1.6.1.pkg
+pkgutil --check-signature dist/LockAnyway-1.7.0.pkg
 ```
 
 ## DMG
@@ -169,7 +169,7 @@ The release DMG script follows the same flow as TilePilot:
 17. Take the AirPods out during an away countdown. The countdown closes, the card reads `AirPods Pro is back` for a few seconds, and the log says `Trusted device reconnected; countdown canceled`.
 18. Trust an iPhone from Nearby devices and carry it to another room. Its row reads Out of range and away mode turns on.
 19. Trust the current network, then join a phone hotspot. After 20 seconds the status reads `Not on a trusted Wi-Fi network`.
-20. Cancel three away countdowns with the mouse within 10 minutes. The top of the menu reads `Away mode paused`, the Away Mode section says it resumes when a trusted device or network is back, and it does.
+20. Cancel three away countdowns with the mouse within 10 minutes. The top of the menu reads `Away mode paused`, the Away Mode section says it resumes when a trusted device or network is back or the Mac sits idle for 1 min, and it does.
 21. Turn Bluetooth off. Trusted devices read Bluetooth off and the normal delay applies.
 22. Open the menu bar menu. The top reads `You're here` and the normal delay. The Away Mode section lists each trusted device and network with a colored circle and its status, and a trusted tag's `heard 12 s ago` counts up while the menu stays open. Flip the Away Mode switch off: the menu stays open, the top reads `On`, and the rows read `Not watched while away mode is off`. Flip it back on. Away delay changes the away delay, Away Settings… opens the Away tab, and Signal Radar… has a radar icon and ⌘R. When a menu bar manager hides the icon, post the distributed notification `com.user.IdleLock.showMenu`, with a number of seconds as the object to close it again, and the menu opens at the top right of the screen.
 23. Add an AirTag and a SmartTag from Item trackers in Add Device. Add… opens the edge controls, starting at Normal or 5 dB below the tag's signal, and a tag weaker than −55 dBm shows a note that tags look alike. After adding, the row offers Remove, and the log shows the chosen edge.
@@ -181,7 +181,7 @@ The release DMG script follows the same flow as TilePilot:
 29. Set a trusted iPhone's range to Desk and carry it 2 meters away. Its row reads Out of range, and away mode turns on within about 20 seconds.
 30. Click a trusted tag's range button. The editor shows Signal now against the edge with a shaded 5 dB band. Drag the slider to -58 dBm and release, step it with the arrows, then click Set Edge Here; the button and the log (`Range for AirTag set to -58 dBm`) follow each change, and reopening Preferences keeps the exact value. In the signal radar, selecting the tag draws its dashed edge ring with the same value.
 31. In Add Device → Nearby devices and in the signal radar, an iPhone reads as its model, such as iPhone 15 Pro Max, with its own name underneath, and Sonos, Govee, and TV codes read as products with the code underneath. Trust the iPhone: its Away row, the menu, and the away reason use the model.
-32. With a trusted device missing, let the away countdown lock the Mac and unlock it. The card says away mode is paused until the device is back, the log says `Unlocked while away`, and no away countdown follows.
+32. With a trusted device missing, let the away countdown lock the Mac and unlock it. The card says away mode is paused until the device is back or the Mac sits idle for 1 min, the log says `Unlocked while away`, and no away countdown follows while you use the Mac. Leave the keyboard and mouse alone: after 1 minute the log says `away mode pause lapsed` and the away countdown locks the Mac. Move the mouse during that countdown instead, and the log says `away mode paused again`.
 33. Click Pause Away Mode on the card or the away countdown. The card closes, the countdown closes, and the Away tab reads Paused.
 34. Click Preview next to Alert and countdown on the Away tab. The card appears with a PREVIEW badge, then the away countdown, and the Mac does not lock.
 35. Open the signal radar and click a trusted tag. Its dashed ring appears with an `AirTag edge` label. Drag the label or the ring outward and release: the label shows the edge and distance while dragging, snaps to Desk, Near, Normal, or Far within 2 dB, and the log says `Range for AirTag set to …`. Click the `Nearby at` button in the tag's row: the device stays selected, the same editor as the Away tab opens, and each change moves the ring.
@@ -189,7 +189,7 @@ The release DMG script follows the same flow as TilePilot:
 37. Let a countdown appear, move the mouse onto `1 hour`, and click it. The buttons stay in place as the card changes to `Lock postponed`, the card stays open while the pointer is on it and closes about a second after it leaves, and the log says `Snoozed for 3600s`.
 38. Let the Mac lock on its own and unlock it within 5 seconds. The menu reads `Locked while you were here today: 1 (no activity 1)` and the log says `Unlocked within 5s of an automatic lock`. Lock Now followed by a quick unlock leaves the count alone.
 39. Leave a trusted SmartTag on the desk for an hour. The log never alternates `Following SmartTag under a new Bluetooth identity` and `Following the SmartTag next to you` every second.
-40. Trust a paired phone that stays unconnected, such as a Galaxy named T24. After a few minutes, open its range button: Time between broadcasts shows a dot for each silence and a red dashed line at the Counts as gone after time. Drag that slider between 5 and 60 seconds: the line moves and the dots recolor while dragging, the arrows change it 1 second at a time, and the log shows the time when the drag ends. Set 10 sec and turn the phone's Bluetooth off: away mode starts about 10 seconds after its last broadcast.
+40. Trust a paired phone that stays unconnected, such as a Galaxy named T24. After a few minutes, open its range button: Time between broadcasts shows a dot for each silence and a red dashed line at the Counts as gone after time. Drag that slider between 5 and 60 seconds: the line moves and the dots recolor while dragging, the arrows change it 1 second at a time, and the log shows the time when the drag ends. Set 10 sec and turn the phone's Bluetooth off: away mode starts about 10 seconds after its last broadcast, the card reads `T24 not heard for 10 sec`, both charts draw a red line at that moment, the line under them names what the phone read, and the log's `Away mode on` line says what it read and for how long. Switch the chart to Signal: each broadcast's dBm sits against the red edge line and the gray line where it counts as nearby again. Carry the phone just past its edge instead: the card reads `T24 out of range` and the Signal chart shows red dots below the edge.
 41. Trust paired headphones and keep them connected. Turn Bluetooth off, sleep the Mac for a minute, wake it, and turn Bluetooth back on so the headphones reconnect. The menu still opens, the log continues after `Bluetooth is on`, and the idle countdown still appears on schedule. Version 1.6.0 could freeze at this step.
 42. Open the signal radar, then minimize it or switch to another Space. Within a few seconds Lock Anyway's CPU drops to its idle level. Bring the radar back: it starts scanning again and fills within a few seconds.
 

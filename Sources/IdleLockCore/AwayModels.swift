@@ -11,6 +11,8 @@ public enum AwayDefaults {
     public static let graceSeconds: TimeInterval = 20
     /// "Counts as gone after" range for devices that aren't tags, set in 1-second steps.
     public static let deviceGoneAfterRange: ClosedRange<TimeInterval> = 5 ... 60
+    /// How much longer the away card's wait button gives a device that isn't a tag.
+    public static let waitLongerStepSeconds: TimeInterval = 2
     /// How far back the range editor's chart of silences between sightings goes.
     public static let heardHistorySeconds: TimeInterval = 1_800
     /// Quiet period after launch, wake from sleep, or Bluetooth power-on.
@@ -19,6 +21,8 @@ public enum AwayDefaults {
     public static let rangeHysteresis = 5
     public static let nagCancelLimit = 3
     public static let nagWindowSeconds: TimeInterval = 600
+    /// A pause Lock Anyway starts on its own lapses once the Mac sits idle this long, so walking away still locks it.
+    public static let pauseLapsesAfterIdleSeconds: TimeInterval = 60
     /// A Bluetooth device must be lost this long before Lock Anyway looks for it under a new identity.
     public static let rediscoveryAfterSeconds: TimeInterval = 60
     /// Weakest advertisement worth connecting to when reading a device name.
@@ -193,6 +197,19 @@ public struct TrustedDevice: Codable, Equatable, Identifiable {
     /// device the wait after it drops out of range.
     public var goneAfter: TimeInterval {
         reportWindow ?? goneAfterSeconds ?? AwayDefaults.graceSeconds
+    }
+
+    /// The away card's offer to wait longer before this device counts as gone. Nil for a tag, which waits in
+    /// report windows, and once the wait is at the slider's maximum.
+    public var waitLongerOffer: AwayNotice.WaitLonger? {
+        guard kind != .tracker else {
+            return nil
+        }
+        let longer = min(goneAfter + AwayDefaults.waitLongerStepSeconds, AwayDefaults.deviceGoneAfterRange.upperBound)
+        guard longer > goneAfter else {
+            return nil
+        }
+        return AwayNotice.WaitLonger(deviceID: id, name: label.title, current: goneAfter, longer: longer)
     }
 
     public static func newTrackerID() -> String {
@@ -438,12 +455,18 @@ public enum SignalFormatter {
 public struct HeardHistory: Equatable {
     /// When the device was heard, oldest first.
     public var times: [Date]
+    /// The signal of each sighting that had one, oldest first.
+    public var signals: [HeardSignal]
+    /// When the device counted as gone, and what it read then.
+    public var gone: [HeardGone]
     /// How long a sighting still counts before the "counts as gone after" wait starts: 35 seconds for a nearby
     /// device's advertisement, and none for a paired device's name broadcast or a tag's report.
     public var staleAfter: TimeInterval
 
-    public init(times: [Date], staleAfter: TimeInterval) {
+    public init(times: [Date], signals: [HeardSignal] = [], gone: [HeardGone] = [], staleAfter: TimeInterval) {
         self.times = times
+        self.signals = signals
+        self.gone = gone
         self.staleAfter = staleAfter
     }
 
@@ -454,6 +477,12 @@ public struct HeardHistory: Equatable {
             HeardGap(end: end, seconds: end.timeIntervalSince(start))
         }
     }
+
+    public mutating func forget(before cutoff: Date) {
+        times.removeAll { $0 < cutoff }
+        signals.removeAll { $0.at < cutoff }
+        gone.removeAll { $0.at < cutoff }
+    }
 }
 
 public struct HeardGap: Equatable, Identifiable {
@@ -462,5 +491,24 @@ public struct HeardGap: Equatable, Identifiable {
 
     public var id: Date {
         end
+    }
+}
+
+public struct HeardSignal: Equatable, Identifiable {
+    public var at: Date
+    public var rssi: Int
+
+    public var id: Date {
+        at
+    }
+}
+
+public struct HeardGone: Equatable, Identifiable {
+    public var at: Date
+    /// The device's status when it counted as gone, such as "Out of range (−81 dBm), not connected".
+    public var reading: String
+
+    public var id: Date {
+        at
     }
 }

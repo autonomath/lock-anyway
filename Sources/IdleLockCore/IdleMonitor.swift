@@ -17,6 +17,7 @@ public final class IdleMonitor {
     private let overlay: CountdownOverlayController
     private let logger: IdleLockLogger
     private let sessionLockReader: SessionLockStateReading
+    private let computerUseCover: ComputerUseCoverReading
     private var timer: Timer?
     private var mode: Mode = .normal
     private var lastHIDError: String?
@@ -28,6 +29,8 @@ public final class IdleMonitor {
     private var returnIdle: TimeInterval?
     /// When and why the last automatic lock was asked for. Lock Now clears it, since you chose that one.
     private var automaticLock: (at: Date, reason: String)?
+    /// True while locking waits for Codex Computer Use to take its cover down.
+    private var waitingForComputerUse = false
 
     /// An automatic lock undone this quickly means you were most likely still at the Mac.
     static let quickUnlockSeconds: TimeInterval = 5
@@ -51,7 +54,8 @@ public final class IdleMonitor {
         lockService: LockControlling,
         overlay: CountdownOverlayController,
         logger: IdleLockLogger,
-        sessionLockReader: SessionLockStateReading = CGSessionLockStateReader()
+        sessionLockReader: SessionLockStateReading = CGSessionLockStateReader(),
+        computerUseCover: ComputerUseCoverReading = CodexLockScreenCoverReader()
     ) {
         self.settings = settings
         self.idleReader = idleReader
@@ -59,6 +63,7 @@ public final class IdleMonitor {
         self.overlay = overlay
         self.logger = logger
         self.sessionLockReader = sessionLockReader
+        self.computerUseCover = computerUseCover
         self.overlay.onSnooze = { [weak self] seconds in
             self?.snooze(seconds: seconds)
         }
@@ -279,6 +284,9 @@ public final class IdleMonitor {
                 pausedIndefinitely: settings.pausedIndefinitely,
                 pausedUntil: settings.pausedUntil
             )
+            if shouldCheckComputerUse(decision), waitForComputerUse() {
+                return
+            }
             handle(decision: decision, idleSeconds: idle, awayReason: lockSchedule.awayReason)
         } catch {
             let message = error.localizedDescription
@@ -289,6 +297,38 @@ public final class IdleMonitor {
             state = .disabled(message)
             schedule(after: 5)
         }
+    }
+
+    /// The cover only matters when Lock Anyway would lock soon, or while it is already waiting for it to go.
+    private func shouldCheckComputerUse(_ decision: IdleMonitorDecision) -> Bool {
+        switch decision {
+        case .countdown, .lockNow:
+            return true
+        case .active:
+            return waitingForComputerUse
+        case .paused:
+            return false
+        }
+    }
+
+    /// Locking behind Codex's cover only starts a loop, since Codex unlocks again within two seconds. Returns
+    /// true while the cover is up and locking waits.
+    private func waitForComputerUse() -> Bool {
+        guard computerUseCover.isCovering() else {
+            if waitingForComputerUse {
+                waitingForComputerUse = false
+                logger.log("Codex's lock screen cover is gone; automatic locking resumed")
+            }
+            return false
+        }
+        if !waitingForComputerUse {
+            waitingForComputerUse = true
+            logger.log("Codex is using this Mac behind its lock screen cover; automatic locking waits until it is done")
+        }
+        hideOverlayUnlessPostponed()
+        state = .computerUse
+        schedule(after: 2)
+        return true
     }
 
     private func handle(decision: IdleMonitorDecision, idleSeconds: TimeInterval, awayReason: String?) {
@@ -629,14 +669,20 @@ public final class IdleMonitor {
             return
         }
         logger.log("Host session unlocked; monitoring rearmed")
-        if let lock = automaticLock, Date().timeIntervalSince(lock.at) < Self.quickUnlockSeconds {
+        // Codex unlocks behind its cover within seconds of a lock, so that unlock says nothing about you.
+        let unlockedByCodex = computerUseCover.isCovering()
+        if unlockedByCodex {
+            logger.log("Codex unlocked this Mac behind its lock screen cover; not counted as you coming back")
+        } else if let lock = automaticLock, Date().timeIntervalSince(lock.at) < Self.quickUnlockSeconds {
             settings.recordQuickUnlock(reason: lock.reason)
             logger.log("Unlocked within \(Int(Self.quickUnlockSeconds))s of an automatic lock (\(lock.reason)); counted as locked while you were here")
         }
         automaticLock = nil
         mode = .normal
         state = .active
-        awaySource?.recordUnlock()
+        if !unlockedByCodex {
+            awaySource?.recordUnlock()
+        }
         schedule(after: 0.25)
     }
 

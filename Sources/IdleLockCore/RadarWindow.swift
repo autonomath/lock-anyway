@@ -137,7 +137,7 @@ struct RadarDecision: Equatable {
             if case .paused = status.suspension {
                 headline = "Away mode is paused until this Mac next locks."
             } else {
-                headline = "Away mode is paused until a trusted device or network is back."
+                headline = "Away mode is paused until a trusted device or network is back or \(AwaySuspension.idleLapse)."
             }
         } else if status.isAway {
             tone = .away

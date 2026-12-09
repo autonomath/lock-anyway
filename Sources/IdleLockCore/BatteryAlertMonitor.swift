@@ -287,7 +287,7 @@ public final class BatteryAlertMonitor {
 
     public static func lockStateSuppressesAlerts(_ state: IdleLockRunState) -> Bool {
         switch state {
-        case .countdown, .locking, .locked:
+        case .countdown, .locking, .locked, .computerUse:
             return true
         case .active, .paused, .disabled:
             return false
